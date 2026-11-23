@@ -1,0 +1,868 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		BFD2E10A1000000000000001 /* DualScreen.icns in Resources */ = {isa = PBXBuildFile; fileRef = BFD2E10A1000000000000002 /* DualScreen.icns */; };
+		07C7B2C02D1CEAB89D6DA82C /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 323402053FE3D2BD7F8874FD /* Sparkle */; };
+		0DB1EB08EFCA0B741F87DD2C /* Statistics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18CD31FFF824F856BD2F368E /* Statistics.swift */; };
+		0E9506AAD987EBCBDFB260BD /* Dashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AC4F143EB279AFB5E9B306A /* Dashboard.swift */; };
+		0F1D1AEFFD2BC93133D1FBEA /* DisplayReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3D29931E33AAE266DC40238 /* DisplayReceiver.swift */; };
+		11CBF1E2A36CA65A8ED738B7 /* Studio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05F5D13CD3EC2B38F532AA45 /* Studio.swift */; };
+		1D871B99203B4880252E614C /* Updates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92BAC05CC40003421C6F37DA /* Updates.swift */; };
+		224269A52EA4D053B8C11F7E /* Input.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AB1A1AD262EF269B98B6922 /* Input.swift */; };
+		247719120A14CDDF55352615 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = C0909F8A2AF187437C883778 /* Localizable.strings */; };
+		27618559B1D824A562AEB703 /* DualScreenKit in Frameworks */ = {isa = PBXBuildFile; productRef = 712F566D8CE3C46AA5971588 /* DualScreenKit */; };
+		3BEAA12ACDBD500DBE94ECBC /* Studio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05F5D13CD3EC2B38F532AA45 /* Studio.swift */; };
+		427D54E23BAAFD463D60A53B /* Camera.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94C5B04F7D2CCDD5C2DC3C3F /* Camera.swift */; };
+		4EADCEE4B03DDD8E688668A9 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4CCCA20BEB48628B21F13A21 /* Foundation.framework */; };
+		5F84C91531A5C4BDF7657FC6 /* SessionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C6FB61A8438DBEC033E168C /* SessionModel.swift */; };
+		669A3EDEDCA9507A58E0AFAA /* DualScreenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E282A0648BB1FC42F5D14AE6 /* DualScreenApp.swift */; };
+		68443612B70268D982F04B8B /* net.dualscreen.studio.camera.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = E3CD80C6AC54AABCCB53F006 /* net.dualscreen.studio.camera.systemextension */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		69E6F588A12526EF78EE43A3 /* SessionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C6FB61A8438DBEC033E168C /* SessionModel.swift */; };
+		6FAB22A56CAD97BBE7A394A4 /* WindowTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CE4896D0EBACDAF600F07C5 /* WindowTools.swift */; };
+		71EC8127E13B2D3DC59A2BA5 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C2F77A2E76607181742F6509 /* Cocoa.framework */; };
+		78C3E7D29E8092D2E0850179 /* DualScreenFiles.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 11A1D045C2290009E80D7840 /* DualScreenFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		829BEABD50540440D3F8532B /* Camera.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94C5B04F7D2CCDD5C2DC3C3F /* Camera.swift */; };
+		8BC1AD041441596FBF97805B /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C2F77A2E76607181742F6509 /* Cocoa.framework */; };
+		96639CD47FBCEEA869BC8945 /* DisplayReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3D29931E33AAE266DC40238 /* DisplayReceiver.swift */; };
+		9782A00F2AD57D0354AC824B /* Dashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AC4F143EB279AFB5E9B306A /* Dashboard.swift */; };
+		9FA522F2812104403EA4FEC1 /* DualScreenKit in Frameworks */ = {isa = PBXBuildFile; productRef = B5BEE5F6B7E6D8BECF022558 /* DualScreenKit */; };
+		A1C6A37BCB2534F0A3A183CE /* DualScreenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E282A0648BB1FC42F5D14AE6 /* DualScreenApp.swift */; };
+		A8A7CF8C04A8890A31AF86D2 /* Surface.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D869468049D8A0A04397C6 /* Surface.swift */; };
+		ACED6B8EC8DBF0A9AE5165D5 /* Sharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8075F298DEE622044D19435F /* Sharing.swift */; };
+		B345D3DBCBC9069496ACAA44 /* Input.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AB1A1AD262EF269B98B6922 /* Input.swift */; };
+		B9D213787B6C111E1BCFCE52 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = C0909F8A2AF187437C883778 /* Localizable.strings */; };
+		C53F201CAAE60FF992EE62D7 /* Provider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7288F7EE46E7E5DC1B1ED295 /* Provider.swift */; };
+		C624CC322BEBE783BA2BBC17 /* Surface.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D869468049D8A0A04397C6 /* Surface.swift */; };
+		C6EA9CABBA7EDBB52A01009A /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C2F77A2E76607181742F6509 /* Cocoa.framework */; };
+		C8628521177BE921B29296A1 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 678F271AA465F4FA07E25D3A /* main.swift */; };
+		D859D2527321DA12382E0FF5 /* Sharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8075F298DEE622044D19435F /* Sharing.swift */; };
+		D9A8DF3104DF08761560B454 /* Updates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92BAC05CC40003421C6F37DA /* Updates.swift */; };
+		DA6E2B7BFF6CBFF1FF0EA1CB /* DualScreenKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6E29CA088454A01B693C7751 /* DualScreenKit */; };
+		E71D74963910F3D901B17B0C /* Statistics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18CD31FFF824F856BD2F368E /* Statistics.swift */; };
+		EBEA254FCDF2ABC56E3B87E4 /* WindowTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CE4896D0EBACDAF600F07C5 /* WindowTools.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		00F161F2D6D80BF0870F959F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8E9B7BD0CBBCCD3A0170CA66 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F044184D64923C94B09FF4B2;
+			remoteInfo = DualScreenCamera;
+		};
+		DD26113EC49F38B35356BB9F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8E9B7BD0CBBCCD3A0170CA66 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2FF331BA1270A7DC60911975;
+			remoteInfo = DualScreenFiles;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		1E2E7D6C32E793DD3DA1F0A3 /* Embed System Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Library/SystemExtensions";
+			dstSubfolderSpec = 16;
+			files = (
+				68443612B70268D982F04B8B /* net.dualscreen.studio.camera.systemextension in Embed System Extensions */,
+			);
+			name = "Embed System Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4E67F3BF076E53DC3446FB3D /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				78C3E7D29E8092D2E0850179 /* DualScreenFiles.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		BFD2E10A1000000000000002 /* DualScreen.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = DualScreen.icns; sourceTree = "<group>"; };
+		05F5D13CD3EC2B38F532AA45 /* Studio.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Studio.swift; sourceTree = "<group>"; };
+		077976C0123DA85242B7F308 /* DualScreen.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DualScreen.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		11A1D045C2290009E80D7840 /* DualScreenFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = DualScreenFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		18CD31FFF824F856BD2F368E /* Statistics.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Statistics.swift; sourceTree = "<group>"; };
+		1AB1A1AD262EF269B98B6922 /* Input.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Input.swift; sourceTree = "<group>"; };
+		1CE4896D0EBACDAF600F07C5 /* WindowTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WindowTools.swift; sourceTree = "<group>"; };
+		4AC4F143EB279AFB5E9B306A /* Dashboard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Dashboard.swift; sourceTree = "<group>"; };
+		4CCCA20BEB48628B21F13A21 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		4F08BE87E233E65E1E5A8496 /* pt-BR */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.strings; name = "pt-BR"; path = "pt-BR.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		678F271AA465F4FA07E25D3A /* main.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		7288F7EE46E7E5DC1B1ED295 /* Provider.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Provider.swift; sourceTree = "<group>"; };
+		8075F298DEE622044D19435F /* Sharing.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Sharing.swift; sourceTree = "<group>"; };
+		8C6FB61A8438DBEC033E168C /* SessionModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SessionModel.swift; sourceTree = "<group>"; };
+		92BAC05CC40003421C6F37DA /* Updates.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Updates.swift; sourceTree = "<group>"; };
+		94C5B04F7D2CCDD5C2DC3C3F /* Camera.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Camera.swift; sourceTree = "<group>"; };
+		9A4F49D40B3615745AEBD655 /* en */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		B0D869468049D8A0A04397C6 /* Surface.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Surface.swift; sourceTree = "<group>"; };
+		C2F77A2E76607181742F6509 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
+		D3D29931E33AAE266DC40238 /* DisplayReceiver.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DisplayReceiver.swift; sourceTree = "<group>"; };
+		E282A0648BB1FC42F5D14AE6 /* DualScreenApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DualScreenApp.swift; sourceTree = "<group>"; };
+		E3CD80C6AC54AABCCB53F006 /* net.dualscreen.studio.camera.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = net.dualscreen.studio.camera.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
+		EDC688F3F1BCF8D1AFC56469 /* DualScreen Display.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "DualScreen Display.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0CCB18139756567A51698FE8 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C6EA9CABBA7EDBB52A01009A /* Cocoa.framework in Frameworks */,
+				DA6E2B7BFF6CBFF1FF0EA1CB /* DualScreenKit in Frameworks */,
+				07C7B2C02D1CEAB89D6DA82C /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		405BA1B7E6113082B6E34938 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				71EC8127E13B2D3DC59A2BA5 /* Cocoa.framework in Frameworks */,
+				27618559B1D824A562AEB703 /* DualScreenKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C69DC202035C048D04E607B1 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4EADCEE4B03DDD8E688668A9 /* Foundation.framework in Frameworks */,
+				9FA522F2812104403EA4FEC1 /* DualScreenKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		ED840662395A0303216C3466 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8BC1AD041441596FBF97805B /* Cocoa.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1416D93F60B246D7BD22914B /* App */ = {
+			isa = PBXGroup;
+			children = (
+				94C5B04F7D2CCDD5C2DC3C3F /* Camera.swift */,
+				4AC4F143EB279AFB5E9B306A /* Dashboard.swift */,
+				D3D29931E33AAE266DC40238 /* DisplayReceiver.swift */,
+				E282A0648BB1FC42F5D14AE6 /* DualScreenApp.swift */,
+				1AB1A1AD262EF269B98B6922 /* Input.swift */,
+				8C6FB61A8438DBEC033E168C /* SessionModel.swift */,
+				8075F298DEE622044D19435F /* Sharing.swift */,
+				18CD31FFF824F856BD2F368E /* Statistics.swift */,
+				05F5D13CD3EC2B38F532AA45 /* Studio.swift */,
+				B0D869468049D8A0A04397C6 /* Surface.swift */,
+				BFD2E10A1000000000000002 /* DualScreen.icns */,
+				92BAC05CC40003421C6F37DA /* Updates.swift */,
+				1CE4896D0EBACDAF600F07C5 /* WindowTools.swift */,
+				C0909F8A2AF187437C883778 /* Localizable.strings */,
+			);
+			name = App;
+			path = Apps/DualScreen;
+			sourceTree = "<group>";
+		};
+		7B5673BC1CB113788BF1B4F9 /* Camera Extension */ = {
+			isa = PBXGroup;
+			children = (
+				678F271AA465F4FA07E25D3A /* main.swift */,
+			);
+			name = "Camera Extension";
+			path = Apps/Extensions/DualScreenCamera;
+			sourceTree = "<group>";
+		};
+		85B59BCF121AC17AE9C7D00D /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				B9E2688B0572404EA08822BA /* OS X */,
+				A4683CBAAEF4FB177CC188EE /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		A4683CBAAEF4FB177CC188EE /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				4CCCA20BEB48628B21F13A21 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		B9E2688B0572404EA08822BA /* OS X */ = {
+			isa = PBXGroup;
+			children = (
+				C2F77A2E76607181742F6509 /* Cocoa.framework */,
+			);
+			name = "OS X";
+			sourceTree = "<group>";
+		};
+		C045C3CAE6B477CA009B0EF8 /* Finder Extension */ = {
+			isa = PBXGroup;
+			children = (
+				7288F7EE46E7E5DC1B1ED295 /* Provider.swift */,
+			);
+			name = "Finder Extension";
+			path = Apps/Extensions/DualScreenFiles;
+			sourceTree = "<group>";
+		};
+		D68F2148BBB9270281400DB2 = {
+			isa = PBXGroup;
+			children = (
+				D9A265FC2DF2F512881D254E /* Products */,
+				85B59BCF121AC17AE9C7D00D /* Frameworks */,
+				1416D93F60B246D7BD22914B /* App */,
+				C045C3CAE6B477CA009B0EF8 /* Finder Extension */,
+				7B5673BC1CB113788BF1B4F9 /* Camera Extension */,
+			);
+			sourceTree = "<group>";
+		};
+		D9A265FC2DF2F512881D254E /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				077976C0123DA85242B7F308 /* DualScreen.app */,
+				EDC688F3F1BCF8D1AFC56469 /* DualScreen Display.app */,
+				11A1D045C2290009E80D7840 /* DualScreenFiles.appex */,
+				E3CD80C6AC54AABCCB53F006 /* net.dualscreen.studio.camera.systemextension */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		2FF331BA1270A7DC60911975 /* DualScreenFiles */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D7C41E5F869C2013EF183F25 /* Build configuration list for PBXNativeTarget "DualScreenFiles" */;
+			buildPhases = (
+				B230CABFBD9DDB98377D464F /* Sources */,
+				405BA1B7E6113082B6E34938 /* Frameworks */,
+				0E82F49B429F0E1D17F6DF6D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DualScreenFiles;
+			packageProductDependencies = (
+				712F566D8CE3C46AA5971588 /* DualScreenKit */,
+			);
+			productName = DualScreenFiles;
+			productReference = 11A1D045C2290009E80D7840 /* DualScreenFiles.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		7C69443E2EEF4FFFEF85AE2D /* DualScreen Display */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FD15A6202B051A0F615FEB65 /* Build configuration list for PBXNativeTarget "DualScreen Display" */;
+			buildPhases = (
+				27D036FA969465BEEEF96408 /* Sources */,
+				C69DC202035C048D04E607B1 /* Frameworks */,
+				334BB2D6D50A53F4AF139869 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "DualScreen Display";
+			packageProductDependencies = (
+				B5BEE5F6B7E6D8BECF022558 /* DualScreenKit */,
+			);
+			productName = "DualScreen Display";
+			productReference = EDC688F3F1BCF8D1AFC56469 /* DualScreen Display.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A96CB5E1EA04F2298CB1F6D3 /* DualScreen */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA09959BC21A3D01F12E397D /* Build configuration list for PBXNativeTarget "DualScreen" */;
+			buildPhases = (
+				25E206E86025A946BC2EA2EE /* Sources */,
+				0CCB18139756567A51698FE8 /* Frameworks */,
+				B04E798895EAD6EF80D49ABA /* Resources */,
+				4E67F3BF076E53DC3446FB3D /* Embed App Extensions */,
+				1E2E7D6C32E793DD3DA1F0A3 /* Embed System Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				92D3AC82000138303313A5E5 /* PBXTargetDependency */,
+				9924FED9C0141756585549BD /* PBXTargetDependency */,
+			);
+			name = DualScreen;
+			packageProductDependencies = (
+				6E29CA088454A01B693C7751 /* DualScreenKit */,
+				323402053FE3D2BD7F8874FD /* Sparkle */,
+			);
+			productName = DualScreen;
+			productReference = 077976C0123DA85242B7F308 /* DualScreen.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F044184D64923C94B09FF4B2 /* DualScreenCamera */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 79F54B438852360DC24D5067 /* Build configuration list for PBXNativeTarget "DualScreenCamera" */;
+			buildPhases = (
+				C7A9E0D30BAEB6712776910F /* Sources */,
+				ED840662395A0303216C3466 /* Frameworks */,
+				A5A6B0E7B12FC4105F38DA3F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DualScreenCamera;
+			productName = DualScreenCamera;
+			productReference = E3CD80C6AC54AABCCB53F006 /* net.dualscreen.studio.camera.systemextension */;
+			productType = "com.apple.product-type.system-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		8E9B7BD0CBBCCD3A0170CA66 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 2630;
+			};
+			buildConfigurationList = 1D21EDCB9DE066828656FDA4 /* Build configuration list for PBXProject "DualScreen" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				"pt-BR",
+				Base,
+			);
+			mainGroup = D68F2148BBB9270281400DB2;
+			minimizedProjectReferenceProxies = 0;
+			packageReferences = (
+				DD2FEBD141DD52A7ECACECC5 /* XCLocalSwiftPackageReference "." */,
+				B1542AD5DEDF8FA7810DB20D /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = D9A265FC2DF2F512881D254E /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A96CB5E1EA04F2298CB1F6D3 /* DualScreen */,
+				7C69443E2EEF4FFFEF85AE2D /* DualScreen Display */,
+				2FF331BA1270A7DC60911975 /* DualScreenFiles */,
+				F044184D64923C94B09FF4B2 /* DualScreenCamera */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		0E82F49B429F0E1D17F6DF6D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		334BB2D6D50A53F4AF139869 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				247719120A14CDDF55352615 /* Localizable.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A5A6B0E7B12FC4105F38DA3F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B04E798895EAD6EF80D49ABA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B9D213787B6C111E1BCFCE52 /* Localizable.strings in Resources */,
+				BFD2E10A1000000000000001 /* DualScreen.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		25E206E86025A946BC2EA2EE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				427D54E23BAAFD463D60A53B /* Camera.swift in Sources */,
+				9782A00F2AD57D0354AC824B /* Dashboard.swift in Sources */,
+				0F1D1AEFFD2BC93133D1FBEA /* DisplayReceiver.swift in Sources */,
+				669A3EDEDCA9507A58E0AFAA /* DualScreenApp.swift in Sources */,
+				B345D3DBCBC9069496ACAA44 /* Input.swift in Sources */,
+				69E6F588A12526EF78EE43A3 /* SessionModel.swift in Sources */,
+				D859D2527321DA12382E0FF5 /* Sharing.swift in Sources */,
+				0DB1EB08EFCA0B741F87DD2C /* Statistics.swift in Sources */,
+				11CBF1E2A36CA65A8ED738B7 /* Studio.swift in Sources */,
+				A8A7CF8C04A8890A31AF86D2 /* Surface.swift in Sources */,
+				D9A8DF3104DF08761560B454 /* Updates.swift in Sources */,
+				EBEA254FCDF2ABC56E3B87E4 /* WindowTools.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		27D036FA969465BEEEF96408 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				829BEABD50540440D3F8532B /* Camera.swift in Sources */,
+				0E9506AAD987EBCBDFB260BD /* Dashboard.swift in Sources */,
+				96639CD47FBCEEA869BC8945 /* DisplayReceiver.swift in Sources */,
+				A1C6A37BCB2534F0A3A183CE /* DualScreenApp.swift in Sources */,
+				224269A52EA4D053B8C11F7E /* Input.swift in Sources */,
+				5F84C91531A5C4BDF7657FC6 /* SessionModel.swift in Sources */,
+				ACED6B8EC8DBF0A9AE5165D5 /* Sharing.swift in Sources */,
+				E71D74963910F3D901B17B0C /* Statistics.swift in Sources */,
+				3BEAA12ACDBD500DBE94ECBC /* Studio.swift in Sources */,
+				C624CC322BEBE783BA2BBC17 /* Surface.swift in Sources */,
+				1D871B99203B4880252E614C /* Updates.swift in Sources */,
+				6FAB22A56CAD97BBE7A394A4 /* WindowTools.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B230CABFBD9DDB98377D464F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C53F201CAAE60FF992EE62D7 /* Provider.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C7A9E0D30BAEB6712776910F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C8628521177BE921B29296A1 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		92D3AC82000138303313A5E5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = DualScreenFiles;
+			target = 2FF331BA1270A7DC60911975 /* DualScreenFiles */;
+			targetProxy = DD26113EC49F38B35356BB9F /* PBXContainerItemProxy */;
+		};
+		9924FED9C0141756585549BD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = DualScreenCamera;
+			target = F044184D64923C94B09FF4B2 /* DualScreenCamera */;
+			targetProxy = 00F161F2D6D80BF0870F959F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		C0909F8A2AF187437C883778 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				9A4F49D40B3615745AEBD655 /* en */,
+				4F08BE87E233E65E1E5A8496 /* pt-BR */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
+/* Begin XCBuildConfiguration section */
+		190882285081E9BFDE7290B1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(DS_CAMERA_ENTITLEMENTS)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(DS_CAMERA_PROFILE_NAME)";
+				CODE_SIGN_IDENTITY = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				INFOPLIST_FILE = Apps/Extensions/DualScreenCamera/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.camera;
+				PRODUCT_NAME = net.dualscreen.studio.camera;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		4A8C4219355FFBFA208087E1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "$(DS_HOST_ENTITLEMENTS)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(DS_HOST_PROFILE_NAME)";
+				DS_HOST_ENTITLEMENTS = Apps/Signing/LocalHost.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Apps/Mac-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
+				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		6C1B9D30F7A3F74D4B1FCF70 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		86C3C0D0EB4E674E9C286151 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		9B1E55904ADFB880F2C87F44 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(DS_FILES_ENTITLEMENTS)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(DS_FILES_PROFILE_NAME)";
+				CODE_SIGN_IDENTITY = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				INFOPLIST_FILE = Apps/Extensions/DualScreenFiles/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.files;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		9DD512154C72CDDCB3F89F64 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "$(DS_HOST_ENTITLEMENTS)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(DS_HOST_PROFILE_NAME)";
+				DS_HOST_ENTITLEMENTS = Apps/Signing/LocalHost.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Apps/Mac-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
+				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A15D5DECF44FF4F2294DE044 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Apps/Mobile-Info.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		C28AD89B6F749354E64E8C08 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(DS_CAMERA_ENTITLEMENTS)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(DS_CAMERA_PROFILE_NAME)";
+				CODE_SIGN_IDENTITY = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				INFOPLIST_FILE = Apps/Extensions/DualScreenCamera/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.camera;
+				PRODUCT_NAME = net.dualscreen.studio.camera;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		E1CCD1B7D3E3F42963A0726B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(DS_FILES_ENTITLEMENTS)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(DS_FILES_PROFILE_NAME)";
+				CODE_SIGN_IDENTITY = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				INFOPLIST_FILE = Apps/Extensions/DualScreenFiles/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.files;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		F5279CD82BD69A11AD746F4A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXTRACT_APP_INTENTS_METADATA = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Apps/Mobile-Info.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1D21EDCB9DE066828656FDA4 /* Build configuration list for PBXProject "DualScreen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6C1B9D30F7A3F74D4B1FCF70 /* Debug */,
+				86C3C0D0EB4E674E9C286151 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		79F54B438852360DC24D5067 /* Build configuration list for PBXNativeTarget "DualScreenCamera" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				190882285081E9BFDE7290B1 /* Release */,
+				C28AD89B6F749354E64E8C08 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA09959BC21A3D01F12E397D /* Build configuration list for PBXNativeTarget "DualScreen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9DD512154C72CDDCB3F89F64 /* Release */,
+				4A8C4219355FFBFA208087E1 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D7C41E5F869C2013EF183F25 /* Build configuration list for PBXNativeTarget "DualScreenFiles" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E1CCD1B7D3E3F42963A0726B /* Release */,
+				9B1E55904ADFB880F2C87F44 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FD15A6202B051A0F615FEB65 /* Build configuration list for PBXNativeTarget "DualScreen Display" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A15D5DECF44FF4F2294DE044 /* Release */,
+				F5279CD82BD69A11AD746F4A /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		DD2FEBD141DD52A7ECACECC5 /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		B1542AD5DEDF8FA7810DB20D /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.10.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		323402053FE3D2BD7F8874FD /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B1542AD5DEDF8FA7810DB20D /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+		6E29CA088454A01B693C7751 /* DualScreenKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DualScreenKit;
+		};
+		712F566D8CE3C46AA5971588 /* DualScreenKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DualScreenKit;
+		};
+		B5BEE5F6B7E6D8BECF022558 /* DualScreenKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DualScreenKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 8E9B7BD0CBBCCD3A0170CA66 /* Project object */;
+}

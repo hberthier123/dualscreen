@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+.DS_Store
+dist/
+node_modules/
+__pycache__/
+.backup-*/
+*.zip
+*.pkg
+*.ipa
+*.mp4
+xcuserdata/

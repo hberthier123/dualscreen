@@ -1,0 +1,1033 @@
+@preconcurrency import AVFoundation
+import Combine
+@preconcurrency import CoreVideo
+import Foundation
+@preconcurrency import Media
+import Network
+@preconcurrency import Transport
+import Wire
+
+#if os(macOS)
+    import AppKit
+    import DesktopCapture
+    import IOKit.pwr_mgt
+#else
+    import UIKit
+#endif
+
+@MainActor
+final class SessionModel: ObservableObject {
+    enum Phase { case idle, searching, listening, connecting, comparing, connected, failed }
+    @Published var phase: Phase = .idle
+    @Published var hosting = false
+    @Published var nearby = [NearbyComputer]()
+    @Published var code = ""
+    @Published var error = ""
+    @Published var port: UInt16 = 0
+    @Published var name = ""
+    @Published var measurements = SessionMeasurements()
+    private var meter = MeasurementWindow()
+    private var measuredPeer = Data()
+    private var clock: Timer?
+    private var peerAcceptsBlockRuns = false
+    private var shouldReconnect = false
+    @Published var frames = 0
+    @Published var bytes = 0
+    @Published var format = ""
+    @Published var cursor: CGPoint?
+    @Published var activePeer = Data()
+    @Published var trusted = (try? TrustedDevices.load()) ?? []
+    private var releaseSlot: (() -> Void)?
+    let sharing = Sharing()
+    let surface = FrameSurface()
+    let discovery = Discovery()
+    private var cameraSender: CameraSender?
+    private var cameraInbox = DisplayReceiver()
+    let cameraSurface = FrameSurface()
+    @Published var cameraAvailable = false
+    #if os(macOS)
+        let cameraInstaller = CameraInstaller()
+        private var cameraOutput = CameraOutput()
+    #endif
+    private var speaker: AudioPlayback?
+    private var microphone: MicrophoneSource?
+    private var audioFailed = false
+    var link: PeerLink?
+    private var identity: MachineIdentity?
+    private var generation = UUID()
+    private(set) var peerGeneration = UUID()
+    private var relayRetries = 0
+    private var remoteAddress: RelayAddress?
+    let mapping = PortMapping()
+    @Published var mappedAddress = ""
+    @Published var remoteInvite = ""
+    private var lastEndpoint: NWEndpoint?
+    private var receiver = DisplayReceiver()
+    private var recoveryTask: Task<Void, Never>?
+    #if os(macOS)
+        private var powerEvents = [NSObjectProtocol]()
+        private var lastPowerChange = 0.0
+        private func observeDisplayPower() {
+            let center = NSWorkspace.shared.notificationCenter
+            for event in powerEvents { center.removeObserver(event) }
+            powerEvents = []
+            guard !hosting else { return }
+            for (notice, awake) in [
+                (NSWorkspace.screensDidSleepNotification, false), (NSWorkspace.screensDidWakeNotification, true),
+            ] {
+                powerEvents.append(
+                    center.addObserver(forName: notice, object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self, self.isConnected, UserDefaults.standard.bool(forKey: "syncDisplayPower")
+                            else { return }
+                            self.link?.send(.powerRequest(awake: awake))
+                        }
+                    })
+            }
+        }
+        private func followDisplayPower(_ awake: Bool) {
+            guard hosting, UserDefaults.standard.bool(forKey: "syncDisplayPower") else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastPowerChange > 0.5 else { return }
+            lastPowerChange = now
+            if awake {
+                var assertion = IOPMAssertionID(0)
+                IOPMAssertionDeclareUserActivity(
+                    "DualScreen display woke" as CFString, kIOPMUserActiveRemote, &assertion)
+            } else {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+                p.arguments = ["displaysleepnow"]
+                try? p.run()
+            }
+        }
+        private var floating: FloatingDisplay?
+        func showFloating() {
+            guard isConnected, !hosting, floating == nil else { return }
+            let panel = FloatingDisplay()
+            floating = panel
+            panel.surface.onPresented = surface.onPresented
+            panel.onClose = { [weak self] in
+                guard let self else { return }
+                self.floating = nil
+                if let (x,y,png) = self.receivedShape { self.surface.shape(png, hotX: x, hotY: y) }
+                self.surface.point(self.cursor)
+                self.link?.send(.controlMessage(action: "pip.off"))
+            }
+            panel.show(from: NSApp.keyWindow)
+            if let (x,y,png) = receivedShape { panel.surface.shape(png, hotX: x, hotY: y) }
+            panel.surface.point(cursor)
+            link?.send(.controlMessage(action: "pip.on"))
+        }
+        let studio = Studio()
+        let poster = InputPoster()
+        private var cursorTimer: Timer?
+        private var fastCursor = false, peerAcceptsMotion = false, peerAcceptsStash = false, peerAcceptsGPULZ4 = false
+        /// The viewer shows 8-bit BGRA sessions (`RetinaTicket.depth8`); the depth itself is `retina.bitDepth` (10 or 8).
+        private var peerAcceptsDepth8 = false
+        /// The viewer announced `RetinaTicket.plain`; the host uses it unless `retina.plainTCP` is set to NO.
+        private var peerAcceptsPlain = false
+        static var wantsPlain: Bool { UserDefaults.standard.object(forKey: "retina.plainTCP") as? Bool ?? true }
+        /// The viewer announced `RetinaTicket.photo`; the host uses it unless `retina.photoFilter` is set to NO.
+        private var peerAcceptsPhoto = false
+        static var wantsPhoto: Bool { UserDefaults.standard.object(forKey: "retina.photoFilter") as? Bool ?? true }
+        /// The viewer announced `RetinaTicket.photoRank`; the host follows unless `retina.photoRank` is set to NO.
+        private var peerWantsPhotoRank = false
+        static var wantsPhotoRank: Bool { UserDefaults.standard.object(forKey: "retina.photoRank") as? Bool ?? true }
+        private var depthSwitch: Task<Void, Never>?
+        /// Capture → channel hand-off that survives a live depth switch (the capture closure outlives the channel).
+        private let retinaRoute = RetinaRoute()
+        static var wantsDepth8: Bool { UserDefaults.standard.integer(forKey: "retina.bitDepth") == 8 }
+        private var retinaHost: RetinaVideoHost?, retinaViewer: RetinaVideoViewer?, retinaPanel: RetinaPanel?
+        private var wantsRetina = false, allowsViewerInput = false, retinaSupported = false
+        private var receivedShape: (Double, Double, Data)?
+        private var retinaScreen: NSScreen?
+        private var savedShape: Data?
+        private var lastHot = CGPoint.zero
+        /// Event-driven pointer position + 60 Hz shape watch (fast cursor viewers); `cursor.timer` YES restores the
+        /// old 120 Hz timer for A/B.
+        private var cursorTracker: EventCursorTracker?
+        private var shapeWatcher: CursorShapeWatcher?
+
+        private func requestRetina(_ link: PeerLink) {
+            wantsRetina = true
+            retinaScreen = RetinaPanel.target
+            guard RetinaPanel.supportsRGB10(on: retinaScreen) else {
+                fail(NSLocalizedString("retina.gpu", comment: ""))
+                return
+            }
+            let generation = peerGeneration
+            link.send(.controlMessage(action: RetinaTicket.motionCopies))
+            link.send(.controlMessage(action: RetinaTicket.request))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.peerGeneration == generation, !self.retinaSupported, self.retinaViewer == nil else { return }
+                self.fail(NSLocalizedString("retina.unsupported", comment: ""))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self, self.peerGeneration == generation, self.wantsRetina, self.retinaPanel == nil else { return }
+                self.fail(NSLocalizedString("retina.timeout", comment: ""))
+            }
+        }
+        private func receiveRetina(_ ticket: RetinaTicket) {
+            guard wantsRetina, retinaViewer == nil, let host = link?.directHost else { return }
+            let generation = peerGeneration
+            retinaViewer = RetinaVideoViewer(host: host, localHost: link?.directLocalHost, ticket: ticket, present: { [weak self] pixel, bytes, route in
+                guard let self, self.peerGeneration == generation else { return }
+                if self.retinaPanel == nil {
+                    let peer = self.link
+                    self.retinaPanel = RetinaPanel(screen: self.retinaScreen, send: self.allowsViewerInput ? { peer?.send($0) } : nil) { [weak self] in self?.stop() }
+                    self.retinaPanel?.onPresented = self.surface.onPresented
+                    if let (x, y, png) = self.receivedShape { self.retinaPanel?.surface.shape(png, hotX: x, hotY: y) }
+                }
+                self.meter.add(bytes: bytes)
+                self.retinaPanel?.show(pixel, bytes: bytes, route: route)
+                self.retinaPanel?.surface.point(self.cursor)
+                if self.format != "5K · RGB10 P3 · LZ4" { self.format = "5K · RGB10 P3 · LZ4" }
+            }, failure: { [weak self] e in
+                Task { @MainActor in
+                    guard let self, self.peerGeneration == generation else { return }
+                    if self.retinaPanel == nil { self.fail(e.localizedDescription) }
+                    else { self.handle(.ended(e.localizedDescription)) }
+                }
+            })
+        }
+        var capture: DesktopStream?
+        var captureTask: Task<Void, Never>?
+    #endif
+    var isActive: Bool { phase != .idle && phase != .failed }
+    var isConnected: Bool { phase == .connected }
+
+    func begin(host: Bool) {
+        stop()
+        hosting = host
+        do { identity = try MachineIdentity.loadPreferringFile() } catch {
+            fail("identity.error")
+            return
+        }
+        guard let identity else { return }
+        let token = generation
+        let failure: (String) -> Void = { [weak self] error in
+            Task { @MainActor in
+                guard self?.generation == token else { return }
+                self?.fail(error)
+            }
+        }
+        if host {
+            phase = .listening
+            do {
+                try discovery.advertise(
+                    name: ProcessInfo.processInfo.hostName, identity: identity.publicKey,
+                    ready: { [weak self] port in
+                        Task { @MainActor in if self?.generation == token { self?.port = port } }
+                    },
+                    incoming: { [weak self] connection, release in
+                        Task { @MainActor in
+                            guard let self, self.generation == token, self.link == nil else {
+                                connection.cancel()
+                                release()
+                                return
+                            }
+                            self.releaseSlot = release
+                            self.attach(connection)
+                        }
+                    }, failure: failure)
+            } catch { fail(error.localizedDescription) }
+        } else {
+            phase = .searching
+            discovery.browse(
+                results: { [weak self] computers in
+                    Task { @MainActor in if self?.generation == token { self?.nearby = computers } }
+                }, failure: failure)
+        }
+    }
+
+    func connect(_ endpoint: NWEndpoint, name: String) {
+        guard !hosting, link == nil, isActive else { return }
+        self.name = name
+        lastEndpoint = endpoint
+        #if os(macOS)
+            let parameters = nearby.first { $0.endpoint == endpoint }?.parameters(preferWired: RetinaPanel.preferred) ?? .udp
+        #else
+            let parameters = NWParameters.udp
+        #endif
+        attach(NWConnection(to: endpoint, using: parameters))
+    }
+
+    func requestDirectRoute() {
+        guard hosting, port > 0 else { return }
+        let token = generation
+        do {
+            try mapping.start(port: port) { [weak self] ip, port in
+                Task { @MainActor in
+                    guard self?.generation == token else { return }
+                    self?.mappedAddress = port > 0 ? "\(ip):\(port)" : ""
+                    if port == 0 { self?.error = "mapping.unavailable" }
+                }
+            }
+        } catch { self.error = "mapping.unavailable" }
+    }
+    func remote(_ value: String, host: Bool, create: Bool) {
+        stop()
+        do {
+            guard let url = URL(string: value) else { throw LinkError.invalidGreeting }
+            let relay = try create ? RelayAddress.create(base: url) : RelayAddress(url)
+            identity = try MachineIdentity.loadPreferringFile()
+            remoteInvite = relay.url.absoluteString
+            remoteAddress = relay
+            hosting = host
+            name = relay.url.host ?? ""
+            attach(nil)
+        } catch { fail("remote.invalid") }
+    }
+    private func attach(_ connection: NWConnection?) {
+        guard let identity else {
+            connection?.cancel()
+            return
+        }
+        let token = UUID()
+        peerGeneration = token
+        phase = .connecting
+        let inbox = DisplayReceiver()
+        receiver = inbox
+        let isDisplay = !hosting
+        let events: (LinkEvent) -> Void = { [weak self] event in
+            if isDisplay, case .message(let frame) = event,
+                frame.message.kind == .compressedPicture || frame.message.kind == .tileUpdate
+            {
+                let size = frame.message.payloadByteCount()
+                inbox.offer(
+                    frame.message,
+                    present: { [weak self] pixel, codec in
+                        MainActor.assumeIsolated {
+                            guard let self, self.peerGeneration == token else { return }
+                            self.bytes += size
+                            self.meter.add(bytes: size)
+                            self.format = codec
+                            #if os(macOS)
+                                (self.floating?.surface ?? self.surface).show(pixel)
+                            #else
+                                self.surface.show(pixel)
+                            #endif
+                        }
+                    },
+                    repair: { [weak self] in
+                        DispatchQueue.main.async { if self?.peerGeneration == token { self?.requestKeyframe() } }
+                    })
+                return
+            }
+            DispatchQueue.main.async {
+                guard let self, self.peerGeneration == token else { return }
+                self.handle(event)
+            }
+        }
+        let role: Role = hosting ? .computer : .display
+        if let remoteAddress {
+            link = PeerLink(relay: remoteAddress, role: role, identity: identity, event: events)
+        } else if let connection {
+            link = PeerLink(connection: connection, role: role, identity: identity, event: events)
+        }
+        link?.start()
+    }
+
+    private func handle(_ event: LinkEvent) {
+        switch event {
+        case .compare(let code, let publicKey):
+            self.code = code
+            activePeer = publicKey
+            if trusted.contains(publicKey.base64EncodedString()) { link?.confirm() } else { phase = .comparing }
+        case .connected(let peer):
+            phase = .connected
+            code = ""
+            activePeer = peer
+            #if os(macOS)
+                observeDisplayPower()
+                if hosting { link?.send(.controlMessage(action: "retina.support.v2")) }
+            #endif
+            shouldReconnect = true
+            relayRetries = 0
+            surface.onPresented = { [weak self] in
+                guard let self, self.isConnected else { return }
+                self.frames += 1
+                self.meter.frame()
+            }
+            if measuredPeer != peer {
+                meter = MeasurementWindow()
+                measuredPeer = peer
+            }
+            meter.resume()
+            clock?.invalidate()
+            clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isConnected else { return }
+                    let ticks = DispatchTime.now().uptimeNanoseconds / 1000
+                    self.link?.send(.healthBeat(echo: 0, sent: ticks))
+                    if !self.hosting && self.receiver.wantsRepair() { self.requestKeyframe() }
+                    self.meter.drop(self.receiver.takeDrops())
+                    self.measurements = self.meter.snapshot()
+                }
+            }
+            trusted.insert(peer.base64EncodedString())
+            persistTrust()
+            if remoteAddress == nil { sharing.offer(self) }
+            if !hosting {
+                if UserDefaults.standard.bool(forKey: "shareCamera") { enableCamera() }
+                if UserDefaults.standard.bool(forKey: "shareMic") { enableMicrophone() }
+                #if os(macOS)
+                    link?.send(.controlMessage(action: "cursor.datagram.v1"))
+                    if RetinaPanel.preferred, let link, remoteAddress == nil {
+                        requestRetina(link)
+                        return
+                    }
+                #endif
+                let blockDecoder = (link?.isWired == true) ? BlockVideo.probed() : nil
+                receiver.setBlocks(blockDecoder)
+                if blockDecoder != nil { link?.send(.controlMessage(action: "bc7.runs.v1")) }
+                link?.send(.decoderOffer(h264: true, hevc: VideoCodec.hevc.hardwareDecoder, bc7: blockDecoder != nil))
+            }
+        case .message(let frame):
+            let payload = frame.message.payloadByteCount()
+            bytes += payload
+            meter.add(bytes: payload)
+            switch frame.message {
+            case .healthBeat(let echo, let sent):
+                let now = DispatchTime.now().uptimeNanoseconds / 1000
+                if echo == 0 {
+                    link?.send(.healthBeat(echo: sent, sent: now))
+                } else if echo <= now {
+                    meter.rtt(Double(now - echo) / 1000)
+                }
+            #if os(macOS)
+            case .controlMessage("retina.support.v2") where !hosting: retinaSupported = true
+            case .controlMessage("retina.mouse.allowed") where !hosting:
+                allowsViewerInput = true
+                retinaPanel?.inputSender = { [weak link] in link?.send($0) }
+            case .controlMessage("cursor.datagram.v1") where hosting: fastCursor = true
+            case .controlMessage(RetinaTicket.motionCopies) where hosting: peerAcceptsMotion = true
+            case .controlMessage(RetinaTicket.stripCache) where hosting: peerAcceptsStash = true
+            case .controlMessage(RetinaTicket.gpuLZ4) where hosting: peerAcceptsGPULZ4 = true
+            case .controlMessage(RetinaTicket.depth8) where hosting: peerAcceptsDepth8 = true
+            case .controlMessage(RetinaTicket.plain) where hosting: peerAcceptsPlain = true
+            case .controlMessage(RetinaTicket.photo) where hosting: peerAcceptsPhoto = true
+            case .controlMessage(RetinaTicket.photoRank) where hosting: peerWantsPhotoRank = true
+            case .controlMessage(RetinaTicket.request) where hosting:
+                guard captureTask == nil, retinaHost == nil, remoteAddress == nil, let peer = link else { return }
+                let generation = peerGeneration
+                do {
+                    if UserDefaults.standard.bool(forKey: "allowInput") && AXIsProcessTrusted() { peer.send(.controlMessage(action: "retina.mouse.allowed")) }
+                    let host = try RetinaVideoHost(motionCopies: peerAcceptsMotion, stripCache: peerAcceptsStash, gpuLZ4: peerAcceptsGPULZ4,
+                        depth8: peerAcceptsDepth8 && Self.wantsDepth8, plain: peerAcceptsPlain && Self.wantsPlain,
+                        photo: peerAcceptsPhoto && Self.wantsPhoto, photoRank: peerWantsPhotoRank && Self.wantsPhotoRank,
+                        offer: { peer.send(.controlMessage(action: $0.action)) },
+                        failure: { [weak self] e in Task { @MainActor in if self?.peerGeneration == generation { self?.handle(.ended(e.localizedDescription)) } } })
+                    retinaHost = host
+                    retinaRoute.host = host
+                    startCapture(preferred: .hevc, cable: false, quality: host)
+                } catch { fail(error.localizedDescription) }
+            case .controlMessage(let action) where !hosting && wantsRetina && action.hasPrefix(RetinaTicket.prefix):
+                if let ticket = RetinaTicket(action: action) { receiveRetina(ticket) }
+            #endif
+            case .controlMessage("bc7.runs.v1") where hosting: peerAcceptsBlockRuns = true
+            case .decoderOffer(let h264, let hevc, let bc7) where hosting:
+                #if os(macOS)
+                    guard captureTask == nil, h264 || hevc else { return }
+                    startCapture(preferred: hevc ? .hevc : .h264, cable: bc7 && link?.isWired == true)
+                #endif
+            default: handleFeature(frame.message)
+            }
+        case .ended(let reason):
+            let endpoint = lastEndpoint
+            let retry = !hosting && shouldReconnect
+            resetPeer()
+            phase = hosting ? .listening : .searching
+            error = reason == "closed" ? "" : reason
+            if remoteAddress != nil {
+                guard relayRetries < 6 else {
+                    fail("relay.unavailable")
+                    return
+                }
+                let delay = UInt64(min(4.0, 0.35 * pow(2, Double(relayRetries))) * 1e9)
+                relayRetries += 1
+                recoveryTask = Task {
+                    try? await Task.sleep(nanoseconds: delay)
+                    if !Task.isCancelled { attach(nil) }
+                }
+            } else if retry, reason != "closed", let endpoint {
+                guard relayRetries < 6 else {
+                    fail("timed out")
+                    return
+                }
+                let delay = UInt64(min(4.0, 0.4 * pow(2, Double(relayRetries))) * 1e9)
+                relayRetries += 1
+                recoveryTask = Task {
+                    try? await Task.sleep(nanoseconds: delay)
+                    if !Task.isCancelled { connect(endpoint, name: name) }
+                }
+            }
+        }
+    }
+
+    func confirm() {
+        link?.confirm()
+        phase = .connecting
+    }
+    func decline() {
+        shouldReconnect = false
+        lastEndpoint = nil
+        if remoteAddress != nil {
+            stop()
+            return
+        }
+        resetPeer()
+        phase = hosting ? .listening : .searching
+    }
+    func clearMeasurements() {
+        let prefs = UserDefaults.standard
+        for key in prefs.dictionaryRepresentation().keys where key.hasPrefix("measurements.") {
+            prefs.removeObject(forKey: key)
+        }
+    }
+    func forget() {
+        sharing.forgetDomains()
+        stop()
+        clearMeasurements()
+        trusted.removeAll()
+        persistTrust()
+    }
+    private func persistTrust() { do { try TrustedDevices.save(trusted) } catch { self.error = "identity.error" } }
+
+    func stop() {
+        generation = UUID()
+        shouldReconnect = false
+        relayRetries = 0
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        discovery.stop()
+        mapping.stop()
+        mappedAddress = ""
+        lastEndpoint = nil
+        remoteAddress = nil
+        remoteInvite = ""
+        resetPeer()
+        meter = MeasurementWindow()
+        measuredPeer = Data()
+        phase = .idle
+        nearby = []
+        port = 0
+        name = ""
+        error = ""
+    }
+    private func resetPeer() {
+        meter.drop(receiver.takeDrops())
+        meter.pause()
+        if !activePeer.isEmpty, clock != nil, UserDefaults.standard.bool(forKey: "saveStats"),
+            let data = try? JSONEncoder().encode(meter.sessionSummary())
+        {
+            UserDefaults.standard.set(data, forKey: "measurements." + activePeer.base64EncodedString())
+        }
+        clock?.invalidate()
+        clock = nil
+        measurements = SessionMeasurements()
+        peerAcceptsBlockRuns = false
+        peerGeneration = UUID()
+        link?.stop()
+        link = nil
+        releaseSlot?()
+        releaseSlot = nil
+        #if os(macOS)
+            for observer in powerEvents { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+            powerEvents = []
+            floating?.close()
+            floating = nil
+            poster.release()
+            retinaPanel?.close()
+            retinaPanel = nil
+            retinaScreen = nil
+            retinaViewer?.stop()
+            retinaViewer = nil
+            retinaHost?.stop()
+            retinaHost = nil
+            fastCursor = false
+            peerAcceptsMotion = false
+            peerAcceptsStash = false
+            peerAcceptsGPULZ4 = false
+            peerAcceptsDepth8 = false
+            peerAcceptsPlain = false
+            peerAcceptsPhoto = false
+            peerWantsPhotoRank = false
+            depthSwitch?.cancel()
+            depthSwitch = nil
+            retinaRoute.host = nil
+            wantsRetina = false
+            retinaSupported = false
+            allowsViewerInput = false
+            receivedShape = nil
+            savedShape = nil
+            cursorTimer?.invalidate()
+            cursorTimer = nil
+            cursorTracker?.stop()
+            cursorTracker = nil
+            shapeWatcher?.stop()
+            shapeWatcher = nil
+            captureTask?.cancel()
+            captureTask = nil
+            if let capture { Task { await capture.stop() } }
+            capture = nil
+        #endif
+        stopFeatures()
+        receiver = DisplayReceiver()
+        surface.onPresented = nil
+        surface.clear()
+        cursor = nil
+        activePeer = Data()
+        code = ""
+        frames = 0
+        bytes = 0
+        format = ""
+    }
+    func fail(_ detail: String) {
+        stop()
+        error = detail
+        phase = .failed
+    }
+    private func requestKeyframe() { link?.send(.controlMessage(action: "keyframe")) }
+    #if os(macOS)
+        private let gate = KeyframeGate()
+        private var lastRepair = 0.0
+        private var cableControl = TileControl()
+        /// One Host.log line per second while the 5K channel is busy: where frames are lost (capture, superseded
+        /// before encoding, or never sent) and how long encode and send + acknowledgement take.
+        func logPipeline() {
+            guard let host = retinaHost else { return }
+            let s = host.takeStats()
+            guard s.offered > 0 || s.sent > 0 else { return }
+            func pct(_ v: [Double], _ p: Double) -> Double {
+                guard !v.isEmpty else { return .nan }
+                let sorted = v.sorted()
+                return sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * p))]
+            }
+            HostDelegate.log(String(format: "pipe %@ captured %d superseded %d encoded %d unchanged %d sent %d %.1f MB | encode ms p50 %.1f p95 %.1f max %.1f | send+ack ms p50 %.1f p95 %.1f max %.1f | scan gpu %d %@ | photo strips %d | %@ | waited ms: encoder p50 %.1f p95 %.1f, socket p50 %.1f p95 %.1f",
+                host.depth8 ? "RGB8" : "RGB10", s.offered, s.superseded, s.encoded, s.unchanged, s.sent, Double(s.bytes) / 1e6,
+                pct(s.encodeMs, 0.5), pct(s.encodeMs, 0.95), pct(s.encodeMs, 1), pct(s.transmitMs, 0.5),
+                pct(s.transmitMs, 0.95), pct(s.transmitMs, 1), s.gpuScans, s.scan as NSString, s.photoStrips,
+                host.plain ? "plain TCP" : "TLS", pct(s.waitMs, 0.5), pct(s.waitMs, 0.95), pct(s.queuedMs, 0.5), pct(s.queuedMs, 0.95)))
+        }
+        /// Apply `retina.bitDepth` to the running 5K session without dropping it: the capture switches format on the
+        /// same virtual display first, then the old channel is retired, a new one is offered, the viewer moves to it
+        /// (keeping the last picture up), and the old channel closes once the new socket is up. One switch runs at a
+        /// time and re-reads the setting, so quick toggles coalesce to the last choice. Viewers that did not announce
+        /// `RetinaTicket.depth8` stay at 10 bits. Race review: Gemini 4 Neon High.
+        func applyRetinaDepth() {
+            guard hosting, peerAcceptsDepth8, retinaHost != nil, capture != nil, link != nil, depthSwitch == nil
+            else { return }
+            let generation = peerGeneration
+            depthSwitch = Task { @MainActor [weak self] in
+                defer { self?.depthSwitch = nil }
+                while let self, self.hosting, self.peerGeneration == generation, let old = self.retinaHost,
+                      let capture = self.capture, let peer = self.link {
+                    let target = Self.wantsDepth8
+                    do {
+                        guard old.depth8 != target else {
+                            // Toggled back while the capture was switching: put the capture back too.
+                            if capture.depth8 != target { try await capture.setDepth8(target) }
+                            break
+                        }
+                        try await capture.setDepth8(target)
+                        guard self.peerGeneration == generation, self.retinaHost === old else { break }
+                        if Self.wantsDepth8 != target { continue }
+                        old.retire()
+                        let host = try RetinaVideoHost(motionCopies: self.peerAcceptsMotion, stripCache: self.peerAcceptsStash,
+                            gpuLZ4: self.peerAcceptsGPULZ4, depth8: target,
+                            plain: self.peerAcceptsPlain && Self.wantsPlain,
+                            photo: self.peerAcceptsPhoto && Self.wantsPhoto,
+                            photoRank: self.peerWantsPhotoRank && Self.wantsPhotoRank, connected: { old.stop() },
+                            offer: { peer.send(.controlMessage(action: $0.action)) },
+                            failure: { [weak self] e in Task { @MainActor in if self?.peerGeneration == generation { self?.handle(.ended(e.localizedDescription)) } } })
+                        self.retinaHost = host
+                        self.retinaRoute.host = host
+                        self.format = target ? "5K · RGB8 P3 · LZ4" : "5K · RGB10 P3 · LZ4"
+                    } catch {
+                        if self.peerGeneration == generation { self.fail(error.localizedDescription) }
+                        break
+                    }
+                }
+            }
+        }
+        private func startCapture(preferred: VideoCodec, cable: Bool, quality: RetinaVideoHost? = nil) {
+            let token = peerGeneration
+            let blockRuns = peerAcceptsBlockRuns
+            let prefs = UserDefaults.standard
+            let extend = quality != nil || !prefs.bool(forKey: "mirror")
+            let fps = prefs.bool(forKey: "lowPower") ? 30 : 60
+            let uhd = cable && prefs.bool(forKey: "uhd")
+            let width = quality != nil ? RetinaFrame.width : (uhd ? 3840 : 1920)
+            let height = quality != nil ? RetinaFrame.height : (uhd ? 2160 : 1080)
+            let sound = prefs.bool(forKey: "sendSound")
+            let peer = link
+            let gate = gate
+            gate.request()
+            let cableControl = TileControl()
+            self.cableControl = cableControl
+            captureTask = Task {
+                do {
+                    let sendPicture: (CVPixelBuffer, CMTime) -> Void
+                    if let quality {
+                        format = quality.depth8 ? "5K · RGB8 P3 · LZ4" : "5K · RGB10 P3 · LZ4"
+                        let route = retinaRoute
+                        sendPicture = { pixel, _ in route.offer(pixel) }
+                    } else {
+                        let encoder: VideoEncoder
+                        if preferred == .hevc,
+                            let hevc = try? VideoEncoder(width: width, height: height, codec: .hevc, fps: fps)
+                        {
+                            encoder = hevc
+                            format = "HEVC"
+                        } else {
+                            encoder = try VideoEncoder(width: width, height: height, codec: .h264, fps: fps)
+                            format = "H.264"
+                        }
+                        let compressedFormat = format
+                        let tile = cable ? BlockVideo.probed() : nil
+                        let tileQueue = DispatchQueue(label: "net.dualscreen.cable.encoder", qos: .userInteractive)
+                        if tile != nil { format = "BC7" }
+                        sendPicture = { pixel, time in
+                            guard cableControl.shouldCapture(time.seconds) else { return }
+                            if let tile, let peer, cableControl.enabled {
+                                guard cableControl.reserve() else { return }
+                                let image = RetainedPicture(pixel)
+                                peer.hasVideoBudget { available in
+                                    guard available else {
+                                        cableControl.release()
+                                        return
+                                    }
+                                    tileQueue.async {
+                                        let reset = gate.take()
+                                        do {
+                                            if let delta = try tile.encode(image.buffer, reset: reset, blockRuns: blockRuns)
+                                            {
+                                                peer.send(delta, disposable: true) { ok in
+                                                    if !ok { gate.request() }
+                                                    cableControl.release()
+                                                }
+                                            } else {
+                                                cableControl.release()
+                                            }
+                                        } catch {
+                                            cableControl.disableCodec()
+                                            Task { @MainActor [weak self] in
+                                                if self?.peerGeneration == token { self?.format = compressedFormat }
+                                            }
+                                            gate.request()
+                                            cableControl.release()
+                                        }
+                                    }
+                                }
+                                return
+                            }
+                            let force = gate.take()
+                            let accepted = encoder.encode(pixel, at: time, forceKey: force, dropped: { gate.request() }) {
+                                message in
+                                peer?.send(message, disposable: true) { ok in
+                                    encoder.reportDelivery(accepted: ok)
+                                    if !ok { gate.request() }
+                                }
+                            }
+                            if force && !accepted { gate.request() }
+                        }
+                    }
+                    let packetizer = AudioPacketizer()
+                    let capture = DesktopStream(
+                        retainForReplay: true, frame: sendPicture,
+                        audio: { sample in
+                            packetizer.ingest(sample) { pcm in
+                                peer?.send(.soundWireImage(sampleRate: 48000, channels: 2, pcm: pcm), disposable: true)
+                            }
+                        },
+                        stopped: { [weak self] error in
+                            Task { @MainActor in
+                                if self?.peerGeneration == token { self?.fail(error.localizedDescription) }
+                            }
+                        })
+                    try await capture.start(extend: extend, width: width, height: height, fps: fps, sound: sound, retina: quality != nil,
+                                            depth8: quality?.depth8 ?? false)
+                    guard peerGeneration == token, !Task.isCancelled else {
+                        await capture.stop()
+                        return
+                    }
+                    self.capture = capture
+                    let captureID = capture.displayID
+                    let canvas = capture.canvas
+                    if self.fastCursor && !UserDefaults.standard.bool(forKey: "cursor.timer") {
+                        // Position on every mouse move (event tap thread), shape changes within ~16 ms.
+                        let link = self.link
+                        let savedHz = UserDefaults.standard.integer(forKey: "cursor.maxHz")
+                        let tracker = EventCursorTracker(
+                            displayID: captureID, canvas: canvas, maxHz: savedHz > 0 ? savedHz : 1000,
+                            onStateChange: { state in
+                                DispatchQueue.main.async {
+                                    MainActor.assumeIsolated { HostDelegate.log("cursor " + state) }
+                                }
+                            }
+                        ) { [weak link] x, y, visible in
+                            link?.sendCursor(x: x, y: y, visible: visible)
+                        }
+                        let watcher = CursorShapeWatcher { [weak link] hotX, hotY, png in
+                            link?.send(.cursorShape(hotX: hotX, hotY: hotY, png: png))
+                        }
+                        tracker.start()
+                        watcher.start()
+                        self.cursorTracker = tracker
+                        self.shapeWatcher = watcher
+                        return
+                    }
+                    var previous: CGPoint?, previousVisible = false
+                    var lastSend = 0.0, lastShape = 0.0
+                    let timer = Timer(timeInterval: self.fastCursor ? 1.0 / 120 : 1.0 / 30, repeats: true) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self, self.peerGeneration == token, let point = CGEvent(source: nil)?.location else { return }
+                            let bounds = CGDisplayBounds(captureID)
+                            let n = PictureGeometry.normalized(desktop: point, bounds: bounds, canvas: canvas)
+                            let p = CGPoint(x: min(1, max(0, n.x)), y: min(1, max(0, n.y)))
+                            let visible = bounds.contains(point)
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if self.fastCursor && visible && now - lastShape >= 0.15 {
+                                self.updateCursorShape()
+                                lastShape = now
+                            }
+                            guard previous != p || previousVisible != visible || now - lastSend >= 0.25 else { return }
+                            lastSend = now
+                            previous = p
+                            previousVisible = visible
+                            if self.fastCursor { self.link?.sendCursor(x: p.x, y: p.y, visible: visible) }
+                            else { self.link?.send(.cursorPosition(x: p.x, y: p.y, visible: visible), disposable: true) }
+                        }
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                    self.cursorTimer = timer
+                } catch {
+                    if peerGeneration == token {
+                        if quality != nil { handle(.ended(error.localizedDescription)) } else { fail(error.localizedDescription) }
+                    }
+                }
+            }
+        }
+        private func updateCursorShape() {
+            let cursor = NSCursor.currentSystem ?? .arrow
+            let size = cursor.image.size
+            guard size.width >= 1, size.height >= 1, size.width <= 128, size.height <= 128,
+                  let tiff = cursor.image.tiffRepresentation else { return }
+            if savedShape == tiff && lastHot == cursor.hotSpot { return }
+            var rect = CGRect(origin: .zero, size: size)
+            guard let src = cursor.image.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+                  let ctx = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2), bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            ctx.draw(src, in: CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+            guard let drawn = ctx.makeImage(), let png = NSBitmapImageRep(cgImage: drawn).representation(using: .png, properties: [:]), png.count <= 128 * 1024 else { return }
+            link?.send(.cursorShape(hotX: cursor.hotSpot.x / size.width, hotY: cursor.hotSpot.y / size.height, png: png))
+            savedShape = tiff
+            lastHot = cursor.hotSpot
+        }
+    #endif
+
+    func handleFeature(_ message: Message) {
+        sharing.receive(message, model: self)
+        switch message {
+        #if os(macOS)
+            case .powerRequest(let awake): followDisplayPower(awake)
+        #endif
+        case .cameraMessage(1, 1280, 720, let bytes) where hosting:
+            guard let msg = try? MessageEnvelope(decoding: bytes).message,
+                case .compressedPicture(1, let key, let config, _) = msg
+            else { return }
+            if key {
+                let expected = Data([0, 0, 5, 0, 0, 0, 2, 208])
+                guard config.starts(with: expected) else {
+                    meter.drop(1)
+                    error = "camera.format.error"
+                    return
+                }
+            }
+            let token = peerGeneration
+            let peer = link
+            cameraInbox.offer(
+                msg,
+                present: { [weak self] pixel, _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.peerGeneration == token, CVPixelBufferGetWidth(pixel) == 1280,
+                            CVPixelBufferGetHeight(pixel) == 720
+                        else { return }
+                        self.cameraAvailable = true
+                        self.cameraSurface.show(pixel)
+                        #if os(macOS)
+                            self.cameraOutput.publish(pixel)
+                        #endif
+                    }
+                }, repair: { peer?.send(.controlMessage(action: "camera.keyframe")) })
+        case .controlMessage("camera.keyframe") where !hosting: cameraSender?.requestKeyframe()
+        case .cursorPosition(let x, let y, let visible) where !hosting:
+            cursor = visible ? CGPoint(x: x, y: y) : nil
+            #if os(macOS)
+                (retinaPanel?.surface ?? floating?.surface ?? surface).point(cursor)
+            #endif
+        #if os(macOS)
+        case .cursorShape(let x, let y, let png) where !hosting && png.count <= 128 * 1024:
+            receivedShape = (x, y, png)
+            (retinaPanel?.surface ?? floating?.surface ?? surface).shape(png, hotX: x, hotY: y)
+        #endif
+        case .soundWireImage(48000, 2, let pcm) where !hosting: play(pcm, virtual: false)
+        case .microphoneAudio(48000, 2, let pcm) where hosting: play(pcm, virtual: true)
+        default: break
+        }
+        #if os(macOS)
+            if case .controlMessage("pip.on") = message {
+                cableControl.suspend(true)
+                gate.request()
+            }
+            if case .controlMessage("pip.off") = message {
+                cableControl.suspend(false)
+                gate.request()
+            }
+            if case .controlMessage("keyframe") = message, hosting {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastRepair >= 0.3 {
+                    lastRepair = now
+                    gate.request()
+                    capture?.repeatLatestFrame()
+                }
+            }
+            if case .desktopInput(enabled: false) = message { poster.release() }
+            if UserDefaults.standard.bool(forKey: "allowInput") {
+                if !hosting || capture != nil {
+                    poster.post(message, display: capture?.displayID ?? CGMainDisplayID(), canvas: capture?.canvas)
+                }
+            }
+        #endif
+    }
+    private func enableCamera() {
+        let token = peerGeneration
+        Task {
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard granted, peerGeneration == token, let link else { return }
+            do { cameraSender = try CameraSender(peer: link) } catch { self.error = error.localizedDescription }
+        }
+    }
+    func stopFeatures() {
+        cameraSender?.stop()
+        cameraSender = nil
+        cameraInbox = DisplayReceiver()
+        cameraSurface.clear()
+        cameraAvailable = false
+        #if os(macOS)
+            cameraOutput = CameraOutput()
+        #endif
+        sharing.reset()
+        speaker = nil
+        microphone = nil
+        audioFailed = false
+    }
+    private func enableMicrophone() {
+        let token = peerGeneration
+        Task {
+            let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+            guard allowed, peerGeneration == token, let peer = link else { return }
+            do {
+                microphone = try MicrophoneSource { pcm in
+                    peer.send(.microphoneAudio(sampleRate: 48000, channels: 2, pcm: pcm), disposable: true)
+                }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+    private func play(_ pcm: Data, virtual: Bool) {
+        guard !audioFailed, pcm.count == AudioPacketizer.bytes else { return }
+        do {
+            if speaker == nil { speaker = try AudioPlayback(virtualMicrophone: virtual) }
+            speaker?.play(pcm)
+        } catch {
+            self.error = virtual ? "driver.required" : error.localizedDescription
+            audioFailed = true
+        }
+    }
+}
+
+// Capture owns the IOSurface. Downstream consumers hold this read-only reference.
+private struct RetainedPicture: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+    init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+}
+private final class TileControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paused = false, busy = false, failed = false
+    private var lastPicture = -Double.infinity
+    func disableCodec() {
+        lock.lock()
+        failed = true
+        lock.unlock()
+    }
+    func shouldCapture(_ seconds: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if paused && seconds >= lastPicture && seconds - lastPicture < 1.0 / 15 { return false }
+        lastPicture = seconds
+        return true
+    }
+    var enabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !paused && !failed
+    }
+    func reserve() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !busy && !paused else { return false }
+        busy = true
+        return true
+    }
+    func release() {
+        lock.lock()
+        busy = false
+        lock.unlock()
+    }
+    func suspend(_ value: Bool) {
+        lock.lock()
+        paused = value
+        lock.unlock()
+    }
+}
+final class KeyframeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var needed = true
+    func request() {
+        lock.lock()
+        needed = true
+        lock.unlock()
+    }
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = needed
+        needed = false
+        return value
+    }
+}
+
+extension Message {
+    fileprivate func payloadByteCount() -> Int {
+        switch self {
+        case .compressedPicture(_, _, let config, let sample): return config.count + sample.count
+        case .tileUpdate(_, _, _, _, let blocks): return blocks.count
+        case .soundWireImage(_, _, let pcm), .microphoneAudio(_, _, let pcm): return pcm.count
+        default: return 0
+        }
+    }
+}
+#if os(macOS)
+    /// Thread-safe pointer from the capture callback to the current 5K channel.
+    final class RetinaRoute: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: RetinaVideoHost?
+        var host: RetinaVideoHost? {
+            get { lock.lock(); defer { lock.unlock() }; return current }
+            set { lock.lock(); current = newValue; lock.unlock() }
+        }
+        func offer(_ pixel: CVPixelBuffer) { host?.offer(pixel) }
+    }
+#endif

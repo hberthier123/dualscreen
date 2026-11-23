@@ -1,0 +1,1254 @@
+#if os(macOS)
+    import CoreVideo
+    import CryptoKit
+    import Foundation
+    import Metal
+    import Network
+    import QuartzCore
+    import Wire
+
+    /// Per-frame receive timings carried on the decoded buffer (CACurrentMediaTime seconds).
+    public struct RetinaTiming {
+        public let header: Double, read: Double, decoded: Double, strips: Int
+        /// Probe code read from the decoded pixels (`defaults write … probe -bool YES`), or -1.
+        public let code: Int
+        private static let key = "net.dualscreen.retina.timing" as CFString
+        static func stamp(_ pixel: CVPixelBuffer, header: Double, read: Double, decoded: Double, strips: Int) {
+            let code = RetinaProbe.enabled ? RetinaProbe.read(pixel) : -1
+            let values = [header, read, decoded, Double(strips), Double(code)].map { NSNumber(value: $0) }
+            CVBufferSetAttachment(pixel, key, values as NSArray, .shouldNotPropagate)
+        }
+        public init(header: Double, read: Double, decoded: Double, strips: Int, code: Int = -1) {
+            self.header = header
+            self.read = read
+            self.decoded = decoded
+            self.strips = strips
+            self.code = code
+        }
+        public func with(code: Int) -> RetinaTiming {
+            RetinaTiming(header: header, read: read, decoded: decoded, strips: strips, code: code)
+        }
+        public static func from(_ pixel: CVPixelBuffer) -> RetinaTiming? {
+            guard let a = CVBufferGetAttachment(pixel, key, nil)?.takeUnretainedValue() as? [NSNumber], a.count == 5
+            else { return nil }
+            return RetinaTiming(header: a[0].doubleValue, read: a[1].doubleValue, decoded: a[2].doubleValue,
+                                strips: a[3].intValue, code: a[4].intValue)
+        }
+    }
+
+    /// Reads a 24-bit counter + 8-bit check drawn by the test pattern as 32 blocks of 16×16 px at (400, 400) px.
+    /// The first error from work running off the read loop (pipelined GPU decode).
+    final class FailureBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var error: Error?
+        func set(_ value: Error) {
+            lock.lock()
+            if error == nil { error = value }
+            lock.unlock()
+        }
+        func take() -> Error? {
+            lock.lock()
+            defer { lock.unlock() }
+            return error
+        }
+    }
+
+    public enum RetinaProbe {
+        public static let enabled = UserDefaults.standard.bool(forKey: "probe")
+        public static let x0 = 400, y0 = 400, block = 16
+        public static func read(_ pixel: CVPixelBuffer) -> Int {
+            guard CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else { return -1 }
+            defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pixel) else { return -1 }
+            let pitch = CVPixelBufferGetBytesPerRow(pixel)
+            return decode(UnsafeRawPointer(base.advanced(by: (y0 + block / 2) * pitch)), origin: x0,
+                          depth8: CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA)
+        }
+        /// Decode the code from the probe row (y0 + block / 2); `origin` is the pixel index of x0 within `row`.
+        public static func decode(_ row: UnsafeRawPointer, origin: Int, depth8: Bool = false) -> Int {
+            var word: UInt32 = 0
+            for i in 0..<32 {
+                let v = row.loadUnaligned(fromByteOffset: (origin + i * block + block / 2) * 4, as: UInt32.self)
+                let bright = depth8 ? (v >> 8) & 0xFF > 128 : (v >> 10) & 0x3FF > 512
+                if bright { word |= 1 << UInt32(i) }
+            }
+            let counter = Int(word & 0xFFFFFF), check = Int(word >> 24)
+            return check == ((counter * 7 + 0x5A) & 0xFF) ? counter : -1
+        }
+    }
+
+    public struct RetinaTicket {
+        public static let motionCopies = "retina.motion-copy.v1"
+        /// The viewer keeps a `RetinaStripCache.defaultSlots` strip stash (GPU decode path only).
+        public static let stripCache = "retina.strip-cache.v1"
+        /// The viewer decodes chunked LZ4 raw records (`RetinaChunked`) on the GPU.
+        public static let gpuLZ4 = "retina.gpu-lz4.v1"
+        /// The viewer can show 8-bit BGRA sessions; the host then sends 8 bits per channel when its setting asks for it.
+        public static let depth8 = "retina.bgra8.v1"
+        /// The viewer accepts the pixel stream over plain TCP (no TLS); it then opens the stream with the ticket's
+        /// 32-byte secret, so only the paired viewer is adopted.
+        public static let plain = "retina.plain-tcp.v1"
+        /// The viewer decodes photo records (`RetinaPhoto`, tag 8), with green bits and rank words.
+        public static let photo = "retina.photo-filter.v3"
+        /// The viewer wants rank words (photo layout 3) wherever a strip allows them: fewer bytes on the wire for
+        /// table lookups at its end.
+        public static let photoRank = "retina.photo-rank.v1"
+        public static let request = "retina.rgb10.v2.request"
+        public static let prefix = "retina.rgb10.v2.port."
+        public let port: UInt16
+        /// 8 bits per channel (BGRA) instead of 10 (only offered to viewers that announced `depth8`).
+        public let depth8: Bool
+        /// Plain TCP instead of TLS (only offered to viewers that announced `plain`).
+        public let plain: Bool
+        fileprivate let secret: Data
+        fileprivate init(port: UInt16, secret: Data, depth8: Bool = false, plain: Bool = false) {
+            self.port = port
+            self.secret = secret
+            self.depth8 = depth8
+            self.plain = plain
+        }
+        public var action: String {
+            Self.prefix + String(port) + "." + secret.base64EncodedString() + (depth8 ? ".8" : "") + (plain ? ".p" : "")
+        }
+        public init?(action: String) {
+            guard action.hasPrefix(Self.prefix), action.utf8.count < 96 else { return nil }
+            let fields = action.dropFirst(Self.prefix.count).split(separator: ".")
+            let options = fields.dropFirst(2)
+            guard fields.count >= 2, fields.count <= 4, options.allSatisfy({ $0 == "8" || $0 == "p" }),
+                Set(options).count == options.count, let port = UInt16(fields[0]), port > 0,
+                let secret = Data(base64Encoded: String(fields[1])), secret.count == 32
+            else { return nil }
+            self.init(port: port, secret: secret, depth8: options.contains("8"), plain: options.contains("p"))
+        }
+    }
+
+    private func word<T: FixedWidthInteger>(_ n: T) -> Data { withUnsafeBytes(of: n.bigEndian) { Data($0) } }
+    private func number<T: FixedWidthInteger>(_ d: Data, at i: Int = 0) -> T {
+        d.withUnsafeBytes { T(bigEndian: $0.loadUnaligned(fromByteOffset: i, as: T.self)) }
+    }
+    private func write(_ data: Data, _ socket: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            socket.send(
+                content: data,
+                completion: .contentProcessed { if let e = $0 { c.resume(throwing: e) } else { c.resume() } })
+        }
+    }
+    private func read(_ n: Int, _ socket: NWConnection) async throws -> Data {
+        try await withCheckedThrowingContinuation { c in
+            socket.receive(minimumIncompleteLength: n, maximumLength: n) { data, _, _, error in
+                if let data, data.count == n {
+                    c.resume(returning: data)
+                } else {
+                    c.resume(throwing: error ?? NWError.posix(.ECONNRESET))
+                }
+            }
+        }
+    }
+    /// Exact-length reads served from large receives: a 45-strip frame took 91 NWConnection hops (header, then
+    /// length + payload per strip), each a dispatch + continuation resume; now it is one per ~4 MB of input.
+    private final class BufferedReader {
+        private let socket: NWConnection
+        private var buffer = Data(), offset = 0
+        /// Chunk-queue mode (`retina.chunkReader`, default on): received chunks are kept as they arrive and each read
+        /// copies its bytes out once. The old mode appended every chunk to one growing buffer, copied each read out of
+        /// it and shifted the leftover down: up to three copies of a 5K frame on the iMac's CPU.
+        static let chunked = UserDefaults.standard.object(forKey: "retina.chunkReader") as? Bool ?? true
+        private var chunks = [Data](), head = 0, headOffset = 0, available = 0
+        init(_ socket: NWConnection) { self.socket = socket }
+        /// Waits for at least the bytes this read still needs (up to 512 KB) instead of any byte: a 6 MB frame
+        /// arrived as hundreds of small receives, each a queue hop and continuation resume on the iMac.
+        private func receive(_ wanted: Int) async throws -> Data {
+            let minimum = Self.chunked ? max(1, min(wanted, 512 << 10)) : 1
+            return try await withCheckedThrowingContinuation { c in
+                socket.receive(minimumIncompleteLength: minimum, maximumLength: max(wanted, 4 << 20)) { data, _, _, error in
+                    if let data, !data.isEmpty { c.resume(returning: data) }
+                    else { c.resume(throwing: error ?? NWError.posix(.ECONNRESET)) }
+                }
+            }
+        }
+        func read(_ n: Int) async throws -> Data {
+            guard Self.chunked else { return try await readBuffered(n) }
+            while available < n {
+                let chunk = try await receive(n - available)
+                chunks.append(chunk)
+                available += chunk.count
+            }
+            // One zero-based copy (the decoders index strips from 0), gathered across chunk boundaries.
+            var out = Data(count: n)
+            var filled = 0
+            out.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                while filled < n {
+                    let chunk = chunks[head]
+                    let take = min(chunk.count - headOffset, n - filled)
+                    chunk.withUnsafeBytes { src in
+                        (dst.baseAddress! + filled).copyMemory(from: src.baseAddress! + headOffset, byteCount: take)
+                    }
+                    filled += take
+                    headOffset += take
+                    if headOffset == chunk.count {
+                        chunks[head] = Data()  // release the consumed chunk now, not when 33 have piled up
+                        head += 1
+                        headOffset = 0
+                    }
+                }
+            }
+            available -= n
+            if head == chunks.count {
+                chunks.removeAll(keepingCapacity: true)
+                head = 0
+            } else if head > 32 {
+                chunks.removeFirst(head)
+                head = 0
+            }
+            return out
+        }
+        private func readBuffered(_ n: Int) async throws -> Data {
+            while buffer.count - offset < n {
+                if offset > 0 {
+                    buffer.removeSubrange(0..<offset)
+                    offset = 0
+                }
+                buffer.append(try await receive(n - buffer.count))
+            }
+            let out = buffer.subdata(in: offset..<(offset + n))
+            offset += n
+            if offset == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                offset = 0
+            }
+            return out
+        }
+    }
+
+    /// Capture can replace the one pending image even while the previous frame is awaiting acknowledgement.
+    /// Per-interval counters of the 5K sender (read and reset with `RetinaVideoHost.takeStats()`).
+    public struct RetinaPipelineStats {
+        /// Captures handed to the channel / replaced by a newer capture before encoding started (dropped).
+        public var offered = 0, superseded = 0
+        /// Encodes that produced a frame / found nothing changed.
+        public var encoded = 0, unchanged = 0
+        public var sent = 0, bytes = 0
+        /// Encode time, and write + acknowledgement time per sent frame (ms).
+        public var encodeMs = [Double](), transmitMs = [Double]()
+        /// Frames whose change scan ran on the GPU, and the encoder's scan policy state at the time of the snapshot.
+        public var gpuScans = 0, scan = ""
+        /// Strips sent as photo records (`RetinaPhoto`).
+        public var photoStrips = 0
+        /// Per frame: how long the capture waited for the encoder, and the encoded frame for the socket (ms).
+        public var waitMs = [Double](), queuedMs = [Double]()
+        public init() {}
+    }
+
+    public final class RetinaVideoHost: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "net.dualscreen.retina.host", qos: .userInteractive)
+        private let lock = NSLock()
+        private let codec: RetinaEncoder
+        private let listener: NWListener
+        private var socket: NWConnection?, candidates = [ObjectIdentifier: NWConnection]()
+        private var latest: CVPixelBuffer?, stopped = false
+        private var latestAt = 0.0, preparedAt = 0.0
+        private var encoding = false, sending = false
+        private var stashTotals = (reused: 0, stashed: 0)
+        private var pipeline = RetinaPipelineStats()
+        public func takeStats() -> RetinaPipelineStats {
+            lock.lock()
+            defer { lock.unlock() }
+            let taken = pipeline
+            pipeline = RetinaPipelineStats()
+            return taken
+        }
+        /// Strip-stash records sent so far (REUSE, STASH).
+        public var stashCounts: (reused: Int, stashed: Int) { lock.lock(); defer { lock.unlock() }; return stashTotals }
+        private func addStash(_ stats: (reused: Int, stashed: Int)) {
+            lock.lock()
+            stashTotals.reused += stats.reused
+            stashTotals.stashed += stats.stashed
+            lock.unlock()
+        }
+        private var prepared: RetinaFrame?
+        private let failure: (Error) -> Void
+        /// 8-bit BGRA session: only buffers of `pixelFormat` are encoded (frames captured before a depth switch are
+        /// dropped).
+        public let depth8: Bool
+        private let pixelFormat: OSType
+        /// Called once, on the channel queue, when the viewer's socket is up (a depth switch then closes the old
+        /// channel, so the viewer never sees its socket drop before it has moved to the new one). Set at init only:
+        /// the listener can be ready before the caller's next line runs.
+        private var connected: (() -> Void)?
+        /// Plain TCP session: the viewer must send this secret first.
+        private let plainSecret: Data?
+        /// The pixel stream runs over plain TCP (no TLS).
+        public var plain: Bool { plainSecret != nil }
+        public init(motionCopies: Bool = false, stripCache: Bool = false, gpuLZ4: Bool = false, depth8: Bool = false,
+                    plain: Bool = false, photo: Bool = false, photoRank: Bool = false, connected: (() -> Void)? = nil,
+                    offer: @escaping (RetinaTicket) -> Void, failure: @escaping (Error) -> Void) throws {
+            self.depth8 = depth8
+            self.connected = connected
+            pixelFormat = RetinaFrame.pixelFormat(depth8: depth8)
+            codec = RetinaEncoder(motionCopies: motionCopies,
+                                  stripCacheSlots: stripCache ? RetinaStripCache.defaultSlots : 0, gpuChunks: gpuLZ4,
+                                  photo: photo, photoRank: photo && photoRank, depth8: depth8)
+            self.failure = failure
+            let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            plainSecret = plain ? secret : nil
+            listener = try NWListener(using: plain
+                ? SessionTLS.plainParameters(keepalive: true)
+                : SessionTLS.parameters(identity: "DualScreen-RGB10-v2", secret: secret, keepalive: true))
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                if case .ready = state, let port = self.listener.port {
+                    offer(.init(port: port.rawValue, secret: secret, depth8: depth8, plain: plain))
+                }
+                if case .failed(let e) = state { self.failed(e) }
+            }
+            listener.newConnectionHandler = { [weak self] conn in self?.accept(conn) ?? conn.cancel() }
+            listener.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 12) { [weak self] in
+                if let self, self.socket == nil { self.failed(NWError.posix(.ETIMEDOUT)) }
+            }
+        }
+        private func accept(_ conn: NWConnection) {
+            guard socket == nil, candidates.count < 4, !isStopped else {
+                conn.cancel()
+                return
+            }
+            let id = ObjectIdentifier(conn)
+            candidates[id] = conn
+            queue.asyncAfter(deadline: .now() + 6) { [weak self] in self?.candidates.removeValue(forKey: id)?.cancel() }
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                guard let self, let conn else { return }
+                switch state {
+                case .ready:
+                    let adopt = { [weak self, weak conn] in
+                        guard let self, let conn else { return }
+                        guard self.candidates.removeValue(forKey: id) != nil, self.socket == nil, !self.isStopped else {
+                            conn.cancel()
+                            return
+                        }
+                        self.socket = conn
+                        self.listener.cancel()
+                        for c in self.candidates.values { c.cancel() }
+                        self.candidates.removeAll()
+                        if let connected = self.connected {
+                            self.connected = nil
+                            connected()
+                        }
+                        self.pump()
+                    }
+                    guard let expected = self.plainSecret else { adopt(); return }
+                    // Plain TCP: the stream starts with the ticket's secret (callbacks run on `queue`, like this handler).
+                    conn.receive(minimumIncompleteLength: expected.count, maximumLength: expected.count) { data, _, _, _ in
+                        if data == expected { adopt() } else { conn.cancel() }
+                    }
+                case .failed(let e):
+                    self.candidates.removeValue(forKey: id)
+                    if self.socket === conn { self.failed(e) }
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+        }
+        private var isStopped: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stopped
+        }
+        public func offer(_ pixel: CVPixelBuffer) {
+            guard CVPixelBufferGetPixelFormatType(pixel) == pixelFormat else { return }
+            lock.lock()
+            guard !stopped else {
+                lock.unlock()
+                return
+            }
+            pipeline.offered += 1
+            if latest != nil { pipeline.superseded += 1 }
+            let wake = latest == nil
+            latest = pixel
+            latestAt = CACurrentMediaTime()
+            lock.unlock()
+            if wake { queue.async { self.pump() } }
+        }
+        private func pump() {
+            guard let socket, !isStopped else { return }
+            if !sending, let frame = prepared {
+                prepared = nil
+                sending = true
+                let queued = (CACurrentMediaTime() - preparedAt) * 1000
+                Task {
+                    do {
+                        let t0 = CACurrentMediaTime()
+                        try await transmit(frame, on: socket)
+                        let ms = (CACurrentMediaTime() - t0) * 1000
+                        let size = frame.strips.reduce(0) { $0 + $1.count }
+                        lock.lock()
+                        pipeline.sent += 1
+                        pipeline.bytes += size
+                        pipeline.transmitMs.append(ms)
+                        pipeline.queuedMs.append(queued)
+                        lock.unlock()
+                        queue.async {
+                            self.sending = false
+                            self.pump()
+                        }
+                    } catch { queue.async { self.failed(error) } }
+                }
+            }
+            // One frame may be prepared while the preceding one is in transit.
+            // Only unencoded captures are replaceable. An encoded delta is never skipped.
+            guard !encoding, prepared == nil else { return }
+            lock.lock()
+            let image = latest
+            latest = nil
+            if image != nil { pipeline.waitMs.append((CACurrentMediaTime() - latestAt) * 1000) }
+            lock.unlock()
+            guard let image else { return }
+            encoding = true
+            Task {
+                do {
+                    let t0 = CACurrentMediaTime()
+                    let frame = try codec.encode(image)
+                    let ms = (CACurrentMediaTime() - t0) * 1000
+                    let scannedOnGPU = codec.lastScan.gpu, scan = codec.scanSummary  // read on the encoding task
+                    let photoStrips = codec.lastPhotoStrips
+                    lock.lock()
+                    if frame != nil { pipeline.encoded += 1 } else { pipeline.unchanged += 1 }
+                    pipeline.encodeMs.append(ms)
+                    if scannedOnGPU { pipeline.gpuScans += 1 }
+                    pipeline.scan = scan
+                    if frame != nil { pipeline.photoStrips += photoStrips }
+                    lock.unlock()
+                    if frame != nil {
+                        let stats = codec.lastCacheStats
+                        addStash(stats)
+                    }
+                    queue.async {
+                        self.encoding = false
+                        guard !self.isStopped else { return }
+                        self.prepared = frame
+                        self.preparedAt = CACurrentMediaTime()
+                        self.pump()
+                    }
+                } catch { queue.async { self.failed(error) } }
+            }
+        }
+        private func transmit(_ frame: RetinaFrame, on socket: NWConnection) async throws {
+            let watchdog = DispatchSource.makeTimerSource(queue: queue)
+            watchdog.setEventHandler { socket.cancel() }
+            func progress() { watchdog.schedule(deadline: .now() + 12) }
+            progress()
+            watchdog.resume()
+            defer { watchdog.cancel() }
+            if Self.singleSend {
+                // Pipelined batches: each 4 MB batch is queued on the connection as soon as it is built, without
+                // waiting for the previous one to be processed (the old path waited after every 1.3 MB batch,
+                // leaving the wire idle while the next one was assembled). NWConnection keeps sends in order; only
+                // the last is awaited, and a failed earlier send cancels the socket so that await throws.
+                let limit = 4 << 20
+                var batch = Data(capacity: limit + RetinaFrame.stripBytes)
+                batch.append(contentsOf: "DR20".utf8)
+                batch.append(word(frame.number))
+                batch.append(word(frame.mask))
+                for strip in frame.strips {
+                    if batch.count + 4 + strip.count > limit {
+                        socket.send(content: batch, completion: .contentProcessed { if $0 != nil { socket.cancel() } })
+                        batch = Data(capacity: limit + RetinaFrame.stripBytes)
+                    }
+                    batch.append(word(UInt32(strip.count)))
+                    batch.append(strip)
+                }
+                try await write(batch, socket)
+                progress()
+                let ack = try await read(8, socket)
+                guard frame.number == number(ack) else { throw VideoError.invalidFrame }
+                return
+            }
+            var batch = Data("DR20".utf8) + word(frame.number) + word(frame.mask)
+            for strip in frame.strips {
+                if batch.count + 4 + strip.count > RetinaFrame.stripBytes {
+                    try await write(batch, socket)
+                    progress()
+                    batch.removeAll(keepingCapacity: true)
+                }
+                batch += word(UInt32(strip.count))
+                batch += strip
+            }
+            try await write(batch, socket)
+            progress()
+            let ack = try await read(8, socket)
+            guard frame.number == number(ack) else { throw VideoError.invalidFrame }
+        }
+        private var retired = false
+        /// Off by default: a cable A/B (bench/sendab, 80 frames x 3 rounds) showed the batched path already fills the
+        /// Thunderbolt bridge (~13 Gbit/s); 4 MB pipelined batches were equal on 18.7 MB frames and 1.2 ms slower on 6 MB.
+        static let singleSend = UserDefaults.standard.object(forKey: "retina.singleSend") as? Bool ?? false
+        /// Being replaced by a new channel (depth switch): a later socket error closes it quietly instead of
+        /// ending the session, since the viewer drops this socket as it moves to the new one.
+        public func retire() {
+            lock.lock()
+            retired = true
+            lock.unlock()
+        }
+        private func failed(_ error: Error) {
+            guard !isStopped else { return }
+            lock.lock()
+            let quiet = retired
+            lock.unlock()
+            stop()
+            if !quiet { failure(error) }
+        }
+        public func stop() {
+            lock.lock()
+            stopped = true
+            latest = nil
+            lock.unlock()
+            queue.async {
+                self.prepared = nil
+                self.listener.cancel()
+                self.socket?.cancel()
+                self.socket = nil
+                for conn in self.candidates.values { conn.cancel() }
+                self.candidates.removeAll()
+            }
+        }
+    }
+
+    /// Whole frames from a callback state machine on the connection's queue (`retina.frameReader`, default on).
+    /// The exact-length reads above copy every strip out of the chunks, and Network.framework reads the socket on
+    /// the same queue that runs the receive handler: while the copy runs nobody reads, the kernel's buffer fills and
+    /// the host stalls. Measured over the cable with the real viewer code on the iMac, a 17 MB frame took 21 ms from
+    /// header to last byte (6.5 Gbit/s) on a link that carries the same frame in 10.5 ms into a receiver that only
+    /// counts its bytes. Chunks arrive as contiguous buffers of about a megabyte, so here a strip that lies inside
+    /// one chunk (two thirds of them) becomes a view of the chunk's own bytes; only strips that straddle two chunks
+    /// are copied. The handler parses, issues the next receive itself, and resumes the read loop once per frame:
+    /// the same frame reads in 15.5 ms, and full-screen video of 17 MB a frame goes from 41 to 57 fps.
+    private struct ReceivedFrame {
+        let number: UInt64, mask: UInt64, strips: [Data]
+        /// When the 20-byte header and the last byte arrived (CACurrentMediaTime).
+        let header: Double, read: Double
+    }
+    private final class FrameReader: @unchecked Sendable {
+        typealias Frame = ReceivedFrame
+        private let socket: NWConnection, queue: DispatchQueue
+        // Everything below is touched only on `queue`, the connection's queue.
+        private var waiter: CheckedContinuation<Frame, Error>?
+        private var failure: Error?
+        /// The header (20 bytes) or a strip's length word (4) being collected.
+        private var small = [UInt8](), smallNeed = 20, inHeader = true
+        private var number: UInt64 = 0, mask: UInt64 = 0, left = 0, strips = [Data](), headerAt = 0.0
+        private var strip: UnsafeMutableRawPointer?, stripSize = 0, stripFilled = 0
+        /// Bytes that arrived after the end of a frame (a host that sends ahead of the acknowledgement).
+        private var backlog = Data()
+        init(_ socket: NWConnection, queue: DispatchQueue) {
+            self.socket = socket
+            self.queue = queue
+        }
+        deinit { free(strip) }
+
+        func next() async throws -> Frame {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Frame, Error>) in
+                queue.async {
+                    if let failure = self.failure {
+                        c.resume(throwing: failure)
+                        return
+                    }
+                    self.waiter = c
+                    if !self.backlog.isEmpty {
+                        let kept = self.backlog
+                        self.backlog = Data()
+                        if self.consume(kept) { return }
+                    }
+                    self.receive()
+                }
+            }
+        }
+        private func receive() {
+            // At least what the current item still needs (up to 512 KB), so a strip does not arrive as hundreds of
+            // small receives; never more than it needs, because the host sends nothing after a frame until the ack.
+            let need = strip != nil ? stripSize - stripFilled : smallNeed - small.count
+            socket.receive(minimumIncompleteLength: max(1, min(need, 512 << 10)), maximumLength: 4 << 20) { data, _, _, error in
+                guard let data, !data.isEmpty else {
+                    self.fail(error ?? NWError.posix(.ECONNRESET))
+                    return
+                }
+                if !self.consume(data) { self.receive() }
+            }
+        }
+        private func fail(_ error: Error) {
+            if failure == nil { failure = error }
+            waiter?.resume(throwing: error)
+            waiter = nil
+        }
+        /// Parses `data`. True when the read loop was resumed (a frame is complete, or the stream is invalid): no
+        /// further receive is issued until `next()` is called again.
+        private func consume(_ data: Data) -> Bool {
+            var complete = false, invalid = false
+            data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                guard let base = buffer.baseAddress else { return }
+                // A chunk of this size is heap storage that lives as long as `data` does (small Data is stored
+                // inline, and its pointer is only good inside this closure).
+                let stable = buffer.count >= 4096
+                var at = 0
+                while at < buffer.count {
+                    if complete {
+                        backlog.append(base.assumingMemoryBound(to: UInt8.self) + at, count: buffer.count - at)
+                        return
+                    }
+                    if let strip {
+                        let take = min(buffer.count - at, stripSize - stripFilled)
+                        // Copied here, on the connection's queue: moving these copies to another queue did not
+                        // shorten the read (15.2 to 15.6 ms either way) and slowed the decode running beside it.
+                        memcpy(strip + stripFilled, base + at, take)
+                        stripFilled += take
+                        at += take
+                        if stripFilled == stripSize {
+                            strips.append(Data(bytesNoCopy: strip, count: stripSize, deallocator: .free))
+                            self.strip = nil
+                            left -= 1
+                            complete = left == 0
+                        }
+                        continue
+                    }
+                    let take = min(buffer.count - at, smallNeed - small.count)
+                    small.append(contentsOf: UnsafeRawBufferPointer(start: base + at, count: take))
+                    at += take
+                    guard small.count == smallNeed else { continue }
+                    if inHeader {
+                        number = small.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self)) }
+                        mask = small.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: 12, as: UInt64.self)) }
+                        guard small.prefix(4).elementsEqual("DR20".utf8), mask != 0, mask & ~RetinaFrame.fullMask == 0 else {
+                            invalid = true
+                            return
+                        }
+                        headerAt = CACurrentMediaTime()
+                        left = mask.nonzeroBitCount
+                        strips.removeAll(keepingCapacity: true)
+                        strips.reserveCapacity(left)
+                        inHeader = false
+                        smallNeed = 4
+                    } else {
+                        let n = Int(small.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) })
+                        guard (1...RetinaFrame.stripBytes).contains(n) else {
+                            invalid = true
+                            return
+                        }
+                        if stable, buffer.count - at >= n {
+                            // The whole strip is in this chunk (most are: chunks run to megabytes): hand the decoder
+                            // the chunk's own bytes. The strip keeps the chunk alive.
+                            strips.append(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + at), count: n,
+                                               deallocator: .custom { _, _ in withExtendedLifetime(data) {} }))
+                            at += n
+                            left -= 1
+                            complete = left == 0
+                        } else {
+                            guard let memory = malloc(n) else {
+                                invalid = true
+                                return
+                            }
+                            strip = memory
+                            stripSize = n
+                            stripFilled = 0
+                        }
+                    }
+                    small.removeAll(keepingCapacity: true)
+                }
+            }
+            if invalid {
+                fail(VideoError.invalidFrame)
+                return true
+            }
+            guard complete else { return false }
+            let frame = Frame(number: number, mask: mask, strips: strips, header: headerAt, read: CACurrentMediaTime())
+            strips = []
+            inHeader = true
+            smallNeed = 20
+            waiter?.resume(returning: frame)
+            waiter = nil
+            return true
+        }
+    }
+
+    /// The plain-TCP pixel stream on a BSD socket (`retina.socketReader`, default on; TLS sessions stay on
+    /// NWConnection). One thread receives straight into a frame-sized buffer and parses it in place, so every strip
+    /// is contiguous where the kernel put it: no copy in user space at all, and the buffers are reused, so the
+    /// kernel writes into pages that are already mapped. `FrameReader` on NWConnection still copies the strips that
+    /// straddle two chunks (a third of the bytes at full rate) on the queue that reads the socket.
+    private final class SocketReader: @unchecked Sendable {
+        private struct Address {
+            var storage = sockaddr_storage()
+            var length: socklen_t = 0
+            var family: Int32 = 0
+            var loopback = false
+        }
+        /// One frame's bytes. Strips are views of it; it returns to the pool when the last of them is released.
+        private final class Arena {
+            /// The largest frame: header, then length word + raw strip for every strip.
+            static let capacity: Int = {
+                let bytes = 20 + RetinaFrame.count * (4 + RetinaFrame.stripBytes)
+                return (bytes + 16383) / 16384 * 16384
+            }()
+            static let keep = 32 << 20
+            let base: UnsafeMutableRawPointer
+            var touched = 0
+            init?() {
+                guard let memory = mmap(nil, Self.capacity, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+                      memory != MAP_FAILED else { return nil }
+                base = memory
+            }
+            deinit { munmap(base, Self.capacity) }
+        }
+        private final class Pool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var free = [Arena]()
+            func take() -> Arena? {
+                lock.lock()
+                defer { lock.unlock() }
+                return free.popLast() ?? Arena()
+            }
+            func give(_ arena: Arena, used: Int) {
+                arena.touched = max(arena.touched, used)
+                // A session's first frame can be 59 MB; do not keep that much resident in every buffer.
+                if arena.touched > Arena.keep {
+                    madvise(arena.base + Arena.keep, (arena.touched - Arena.keep + 16383) / 16384 * 16384, MADV_FREE)
+                    arena.touched = Arena.keep
+                }
+                lock.lock()
+                if free.count < 3 { free.append(arena) }
+                lock.unlock()
+            }
+        }
+        private final class Lease {
+            let arena: Arena, pool: Pool, used: Int
+            init(_ arena: Arena, pool: Pool, used: Int) {
+                self.arena = arena
+                self.pool = pool
+                self.used = used
+            }
+            deinit { pool.give(arena, used: used) }
+        }
+
+        private let fd: Int32
+        private let pool = Pool()
+        private let lock = NSLock()
+        private var waiter: CheckedContinuation<ReceivedFrame, Error>?
+        private var ready = [Result<ReceivedFrame, Error>]()
+        private var failure: Error?
+        /// Guards `closed` and the descriptor against a send after close.
+        private let sendLock = NSLock()
+        private var closed = false
+        let loopback: Bool
+
+        /// nil when `host` (or `localHost`) is not a literal address this socket can be given: the caller then
+        /// uses NWConnection.
+        init?(host: NWEndpoint.Host, port: UInt16, localHost: NWEndpoint.Host?, secret: Data) {
+            guard let remote = Self.address(host, port: port) else { return nil }
+            var local: Address?
+            if let localHost {
+                guard let bound = Self.address(localHost, port: 0), bound.family == remote.family else { return nil }
+                local = bound
+            }
+            let fd = socket(remote.family, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            self.fd = fd
+            loopback = remote.loopback
+            func set(_ level: Int32, _ name: Int32, _ value: Int32) {
+                var v = value
+                setsockopt(fd, level, name, &v, socklen_t(MemoryLayout<Int32>.size))
+            }
+            set(SOL_SOCKET, SO_NOSIGPIPE, 1)
+            set(SOL_SOCKET, SO_RCVBUF, 4 << 20)
+            set(IPPROTO_TCP, TCP_NODELAY, 1)
+            // The same keepalive as `SessionTLS.plainParameters`: a dead peer ends the read within 5 s.
+            set(SOL_SOCKET, SO_KEEPALIVE, 1)
+            set(IPPROTO_TCP, TCP_KEEPALIVE, 2)
+            set(IPPROTO_TCP, TCP_KEEPINTVL, 1)
+            set(IPPROTO_TCP, TCP_KEEPCNT, 3)
+            let thread = Thread { [self] in run(remote: remote, local: local, secret: secret) }
+            thread.name = "net.dualscreen.retina.socket"
+            thread.qualityOfService = .userInteractive
+            thread.start()
+        }
+
+        private static func address(_ host: NWEndpoint.Host, port: UInt16) -> Address? {
+            var out = Address()
+            switch host {
+            case .ipv4(let a):
+                var sin = sockaddr_in()
+                sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                sin.sin_family = sa_family_t(AF_INET)
+                sin.sin_port = port.bigEndian
+                guard a.rawValue.count == 4 else { return nil }
+                a.rawValue.withUnsafeBytes { memcpy(&sin.sin_addr, $0.baseAddress!, 4) }
+                memcpy(&out.storage, &sin, MemoryLayout<sockaddr_in>.size)
+                out.length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                out.family = AF_INET
+                out.loopback = a.isLoopback
+            case .ipv6(let a):
+                var sin = sockaddr_in6()
+                sin.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                sin.sin6_family = sa_family_t(AF_INET6)
+                sin.sin6_port = port.bigEndian
+                guard a.rawValue.count == 16 else { return nil }
+                a.rawValue.withUnsafeBytes { memcpy(&sin.sin6_addr, $0.baseAddress!, 16) }
+                sin.sin6_scope_id = UInt32(a.interface?.index ?? 0)
+                // A link-local address means nothing without its interface.
+                if a.isLinkLocal, sin.sin6_scope_id == 0 { return nil }
+                memcpy(&out.storage, &sin, MemoryLayout<sockaddr_in6>.size)
+                out.length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                out.family = AF_INET6
+                out.loopback = a.isLoopback
+            case .name(let name, _):
+                if let a = IPv4Address(name) { return address(.ipv4(a), port: port) }
+                if let a = IPv6Address(name) { return address(.ipv6(a), port: port) }
+                return nil
+            @unknown default:
+                return nil
+            }
+            return out
+        }
+
+        func next() async throws -> ReceivedFrame {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<ReceivedFrame, Error>) in
+                lock.lock()
+                if !ready.isEmpty {
+                    let result = ready.removeFirst()
+                    lock.unlock()
+                    c.resume(with: result)
+                } else if let failure {
+                    lock.unlock()
+                    c.resume(throwing: failure)
+                } else {
+                    waiter = c
+                    lock.unlock()
+                }
+            }
+        }
+        private func deliver(_ result: Result<ReceivedFrame, Error>) {
+            lock.lock()
+            if case .failure(let error) = result, failure == nil { failure = error }
+            if let c = waiter {
+                waiter = nil
+                lock.unlock()
+                c.resume(with: result)
+            } else {
+                ready.append(result)
+                lock.unlock()
+            }
+        }
+        /// The 8-byte acknowledgement. Returns the error, if any.
+        func acknowledge(_ sequence: UInt64) -> Error? {
+            var word = sequence.bigEndian
+            return withUnsafeBytes(of: &word) { send($0) }
+        }
+        private func send(_ bytes: UnsafeRawBufferPointer) -> Error? {
+            sendLock.lock()
+            defer { sendLock.unlock() }
+            guard !closed else { return NWError.posix(.ECANCELED) }
+            var sent = 0
+            while sent < bytes.count {
+                let n = Darwin.send(fd, bytes.baseAddress! + sent, bytes.count - sent, 0)
+                if n > 0 { sent += n } else if errno != EINTR { return NWError.posix(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
+            return nil
+        }
+        /// Ends the read (and a connect in progress); the thread then closes the descriptor.
+        func cancel() {
+            sendLock.lock()
+            if !closed { shutdown(fd, SHUT_RDWR) }
+            sendLock.unlock()
+        }
+
+        private func posix() -> Error { NWError.posix(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        private func connect(_ remote: Address, _ local: Address?) throws {
+            if var local {
+                let status = withUnsafePointer(to: &local.storage) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, local.length) }
+                }
+                if status != 0 { throw posix() }
+            }
+            // Non-blocking connect with the 10 s limit the NWConnection path has.
+            let flags = fcntl(fd, F_GETFL, 0)
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            var remote = remote
+            let status = withUnsafePointer(to: &remote.storage) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, remote.length) }
+            }
+            if status != 0 {
+                guard errno == EINPROGRESS else { throw posix() }
+                var item = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                var waited: Int32 = 0
+                repeat { waited = poll(&item, 1, 10_000) } while waited < 0 && errno == EINTR
+                guard waited > 0 else { throw NWError.posix(waited == 0 ? .ETIMEDOUT : (POSIXErrorCode(rawValue: errno) ?? .EIO)) }
+                var failure: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &size)
+                guard failure == 0 else { throw NWError.posix(POSIXErrorCode(rawValue: failure) ?? .EIO) }
+            }
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
+
+        private func run(remote: Address, local: Address?, secret: Data) {
+            do {
+                try connect(remote, local)
+                // The ticket's secret first: the host adopts only the paired viewer.
+                if let error = secret.withUnsafeBytes({ send($0) }) { throw error }
+                guard var arena = pool.take() else { throw NWError.posix(.ENOMEM) }
+                var filled = 0
+                while true {
+                    var parsed = 0, left = -1, number: UInt64 = 0, mask: UInt64 = 0, headerAt = 0.0
+                    var spans = [(offset: Int, count: Int)]()
+                    while true {
+                        if left < 0, filled >= 20 {
+                            let magic = arena.base.loadUnaligned(as: UInt32.self)
+                            number = UInt64(bigEndian: arena.base.loadUnaligned(fromByteOffset: 4, as: UInt64.self))
+                            mask = UInt64(bigEndian: arena.base.loadUnaligned(fromByteOffset: 12, as: UInt64.self))
+                            guard magic == UInt32(bigEndian: 0x4452_3230), mask != 0, mask & ~RetinaFrame.fullMask == 0
+                            else { throw VideoError.invalidFrame }  // "DR20"
+                            headerAt = CACurrentMediaTime()
+                            left = mask.nonzeroBitCount
+                            parsed = 20
+                            spans.reserveCapacity(left)
+                        }
+                        while left > 0, filled - parsed >= 4 {
+                            let n = Int(UInt32(bigEndian: arena.base.loadUnaligned(fromByteOffset: parsed, as: UInt32.self)))
+                            guard (1...RetinaFrame.stripBytes).contains(n) else { throw VideoError.invalidFrame }
+                            if filled - parsed - 4 < n { break }
+                            spans.append((parsed + 4, n))
+                            parsed += 4 + n
+                            left -= 1
+                        }
+                        if left == 0 { break }
+                        // Whatever has arrived, up to the end of the buffer: the host sends nothing past this
+                        // frame before its acknowledgement, and a strip that is still arriving stays contiguous.
+                        guard filled < Arena.capacity else { throw VideoError.invalidFrame }
+                        let n = recv(fd, arena.base + filled, Arena.capacity - filled, 0)
+                        if n > 0 { filled += n } else if n == 0 { throw NWError.posix(.ECONNRESET) } else if errno != EINTR { throw posix() }
+                    }
+                    let readAt = CACurrentMediaTime()
+                    // Bytes past the frame (a host that sends ahead of the acknowledgement) open the next buffer.
+                    guard let following = pool.take() else { throw NWError.posix(.ENOMEM) }
+                    let extra = filled - parsed
+                    if extra > 0 { memcpy(following.base, arena.base + parsed, extra) }
+                    let lease = Lease(arena, pool: pool, used: filled)
+                    let base = arena.base
+                    let strips = spans.map { span in
+                        Data(bytesNoCopy: base + span.offset, count: span.count,
+                             deallocator: .custom { _, _ in withExtendedLifetime(lease) {} })
+                    }
+                    deliver(.success(ReceivedFrame(number: number, mask: mask, strips: strips, header: headerAt, read: readAt)))
+                    arena = following
+                    filled = extra
+                }
+            } catch {
+                deliver(.failure(error))
+            }
+            sendLock.lock()
+            closed = true
+            close(fd)
+            sendLock.unlock()
+        }
+    }
+
+    public final class RetinaVideoViewer {
+        /// Acknowledge each frame once decoded instead of after its present (`defaults write <app>
+        /// retina.earlyAck -bool NO` restores the old stop-and-wait).
+        public static var earlyAck = UserDefaults.standard.object(forKey: "retina.earlyAck") as? Bool ?? true
+        /// GPU path: acknowledge a frame as soon as it is read and decode it while the next one arrives (at most one
+        /// frame decoding). Stop-and-wait after decode left read + decode + GPU in series, about 18 ms per frame for a
+        /// full-screen change on the iMac (a 55 fps ceiling). `defaults write net.dualscreen.legacydisplay
+        /// retina.pipelinedAck -bool NO` restores acknowledge-after-decode.
+        public static var pipelinedAck = UserDefaults.standard.object(forKey: "retina.pipelinedAck") as? Bool ?? true
+        /// Announce plain TCP for the pixel stream (`retina.plainTCP -bool NO` keeps TLS).
+        public static var announcesPlain: Bool { UserDefaults.standard.object(forKey: "retina.plainTCP") as? Bool ?? true }
+        /// Ask for rank words (`retina.photoRank -bool NO` turns them off). On since 0.9.8: over the cable with the
+        /// real viewer on the iMac, the read is what bounds heavy video, and rank words are a fifth fewer bytes with
+        /// far fewer planes to unpack. Full-screen video of 17 MB a frame: 13.4 MB, read 15.2 -> 10.2 ms, the CPU
+        /// part of the decode 10.3 -> 3.8 ms, header to drawn 29 -> 18 ms, 57 -> 60 fps. (Timed alone, one frame at a
+        /// time, the rank decode had looked 0.8 ms slower, which kept them off before.)
+        public static var announcesPhotoRank: Bool {
+            announcesPhoto && (UserDefaults.standard.object(forKey: "retina.photoRank") as? Bool ?? true)
+        }
+        /// Announce photo records (`retina.photoFilter -bool NO` turns them off).
+        /// On Intel only with AVX2 and BMI2: the display app's photo code is built for them (`Tools/package-legacy.py`).
+        public static var announcesPhoto: Bool {
+            guard UserDefaults.standard.object(forKey: "retina.photoFilter") as? Bool ?? true else { return false }
+            #if arch(x86_64)
+            func has(_ name: String) -> Bool {
+                var flag: Int32 = 0, size = MemoryLayout<Int32>.size
+                return sysctlbyname(name, &flag, &size, nil, 0) == 0 && flag == 1
+            }
+            return has("hw.optional.avx2_0") && has("hw.optional.bmi2")
+            #else
+            return true
+            #endif
+        }
+        /// The stream: an NWConnection, or for a plain-TCP session a BSD socket (`SocketReader`).
+        private let conn: NWConnection?
+        private let plainSocket: SocketReader?
+        /// `retina.socketReader -bool NO` keeps plain-TCP sessions on NWConnection.
+        static let socketReader = UserDefaults.standard.object(forKey: "retina.socketReader") as? Bool ?? true
+        private let queue = DispatchQueue(label: "net.dualscreen.retina.viewer", qos: .userInteractive)
+        private let state = ViewerState()
+        private final class ViewerState: @unchecked Sendable {
+            let lock = NSLock()
+            var stopped = false
+            var isStopped: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return stopped
+            }
+            func finish() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if stopped { return false }
+                stopped = true
+                return true
+            }
+        }
+        /// Decode on the GPU when the viewer passes its Metal device and queue (`defaults write <app>
+        /// retina.gpuDecode -bool NO` keeps the CPU decoder).
+        public static var gpuDecode = UserDefaults.standard.object(forKey: "retina.gpuDecode") == nil
+            || UserDefaults.standard.bool(forKey: "retina.gpuDecode")
+        /// Set when a GPU decoder could not be created; later sessions then neither try it nor announce the stash.
+        public static var gpuUnavailable = false
+        /// Announce `RetinaTicket.stripCache` (`defaults write <app> retina.stripCache -bool NO` turns it off).
+        /// Announce `RetinaTicket.gpuLZ4` (opt-in: `defaults write <app> retina.gpuLZ4 -bool YES`). Measured on a
+        /// 2017 iMac it trades ~25-35% more wire bytes for less iMac CPU; the decode gain depends on GPU clocks.
+        public static var announcesGPULZ4: Bool {
+            gpuDecode && !gpuUnavailable && UserDefaults.standard.bool(forKey: "retina.gpuLZ4")
+        }
+        public static var announcesStripCache: Bool {
+            gpuDecode && !gpuUnavailable && (UserDefaults.standard.object(forKey: "retina.stripCache") == nil
+                || UserDefaults.standard.bool(forKey: "retina.stripCache"))
+        }
+        private var gpuCodec: RetinaGPUDecoder?
+        /// GPU decodes block on pins and staging slots: run them on their own thread, not Swift's cooperative pool.
+        /// Its QoS is a balance, measured on the 4-core iMac with real full-screen video and with four busy
+        /// default-priority processes on the iMac.
+        /// TLS session (the receive path decrypts on the CPU), 26 MB LZ4 frames:
+        ///   user-initiated: 19 fps, because the decode workers starve the receive path (raising only the read
+        ///     loop's own priority does not help); under load decode p95 stays at 4 ms. With photo records over TLS
+        ///     it is the same trade: 51 against 57 fps on heavy video.
+        ///   utility (viewers 0.9.0 to 0.9.3): 23 fps, but under load decode p95 went from 4 to 115 ms on any content.
+        ///   default: 22.5 fps and decode p95 6 to 18 ms under load. This is the setting for TLS.
+        /// Plain TCP session (the cable): the receive path needs almost no CPU, so user-initiated costs nothing idle
+        /// (60 fps either way on 13 MB frames) and under load holds decode p95 at 6 ms where default lets it reach
+        /// 22 to 27 ms (header to drawn p95 19 against 37 to 40 ms). This is the setting for plain TCP.
+        private let decodeQueue: DispatchQueue
+        /// `retina.decodeQoS` = utility | default | initiated | interactive overrides the choice above (for measuring).
+        static func decodeQoS(plain: Bool) -> DispatchQoS {
+            switch UserDefaults.standard.string(forKey: "retina.decodeQoS") {
+            case "utility": return .utility
+            case "default": return .default
+            case "initiated": return .userInitiated
+            case "interactive": return .userInteractive
+            default: return plain ? .userInitiated : .default
+            }
+        }
+        /// Read whole frames with `FrameReader` (`retina.frameReader -bool NO` restores the per-strip reads).
+        static let frameReader = UserDefaults.standard.object(forKey: "retina.frameReader") as? Bool ?? true
+        /// The read loop's task priority (`retina.readPriority`, a QoS raw value): user-interactive (0x21) unless set.
+        private static let readPriority = TaskPriority(
+            rawValue: UInt8(clamping: UserDefaults.standard.object(forKey: "retina.readPriority") as? Int ?? 0x21))
+        public var decodesOnGPU: Bool { gpuCodec != nil }
+        public init(
+            host: NWEndpoint.Host, localHost: NWEndpoint.Host? = nil, ticket: RetinaTicket,
+            gpu: (device: MTLDevice, queue: MTLCommandQueue)? = nil, stripCache: Bool = false, gpuLZ4: Bool = false,
+            presentGPU: (@MainActor (RetinaGPUFrame, Int, String) -> Void)? = nil,
+            present: @escaping @MainActor (CVPixelBuffer, Int, String) -> Void, failure: @escaping (Error) -> Void
+        ) {
+            decodeQueue = DispatchQueue(label: "net.dualscreen.retina.decode", qos: Self.decodeQoS(plain: ticket.plain))
+            let state = self.state
+            let plainSocket = ticket.plain && Self.socketReader
+                ? SocketReader(host: host, port: ticket.port, localHost: localHost, secret: ticket.secret) : nil
+            self.plainSocket = plainSocket
+            var socket: NWConnection?
+            if plainSocket == nil {
+                let parameters = ticket.plain
+                    ? SessionTLS.plainParameters(keepalive: true)
+                    : SessionTLS.parameters(identity: "DualScreen-RGB10-v2", secret: ticket.secret, keepalive: true)
+                if let localHost { parameters.requiredLocalEndpoint = .hostPort(host: localHost, port: .any) }
+                let conn = NWConnection(host: host, port: NWEndpoint.Port(rawValue: ticket.port)!, using: parameters)
+                socket = conn
+                // Plain TCP: identify ourselves with the secret before anything else (queued until the connection is ready).
+                if ticket.plain { conn.send(content: ticket.secret, completion: .contentProcessed { if $0 != nil { conn.cancel() } }) }
+                let deadline = DispatchWorkItem { [weak conn] in conn?.cancel() }
+                queue.asyncAfter(deadline: .now() + 10, execute: deadline)
+                conn.stateUpdateHandler = { status in
+                    switch status {
+                    case .ready, .failed, .cancelled: deadline.cancel()
+                    default: break
+                    }
+                }
+                conn.start(queue: queue)
+            }
+            conn = socket
+            // What the read loop needs from either stream.
+            let cancelStream: @Sendable () -> Void = { [socket] in
+                socket?.cancel()
+                plainSocket?.cancel()
+            }
+            let acknowledge: @Sendable (UInt64, @escaping @Sendable (Error?) -> Void) -> Void = { [socket] sequence, done in
+                if let plainSocket {
+                    done(plainSocket.acknowledge(sequence))
+                } else {
+                    socket?.send(content: word(sequence), completion: .contentProcessed { done($0) })
+                }
+            }
+            @Sendable func acknowledged(_ sequence: UInt64) async throws {
+                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                    acknowledge(sequence) { if let error = $0 { c.resume(throwing: error) } else { c.resume() } }
+                }
+            }
+            let gpuCodec = RetinaVideoViewer.gpuDecode && presentGPU != nil
+                ? gpu.flatMap {
+                    RetinaGPUDecoder(device: $0.device, queue: $0.queue,
+                                     cacheSlots: stripCache ? RetinaStripCache.defaultSlots : 0, chunks: gpuLZ4,
+                                     depth8: ticket.depth8)
+                } : nil
+            self.gpuCodec = gpuCodec
+            // The host was told this viewer reads stash records, which only the GPU decoder does: without it, fail
+            // this session; the next one connects without the stash on the CPU decoder.
+            let unusable = (stripCache || gpuLZ4) && gpuCodec == nil
+            if presentGPU != nil && RetinaVideoViewer.gpuDecode && gpuCodec == nil {
+                RetinaVideoViewer.gpuUnavailable = true
+            }
+            let decodeQueue = self.decodeQueue
+            let decodeFailure = FailureBox()
+            let frames = Self.frameReader ? socket.map { FrameReader($0, queue: queue) } : nil
+            Task(priority: Self.readPriority) { [socket] in
+                let codec = RetinaFastDecoder(depth8: ticket.depth8)
+                let input = socket.map { BufferedReader($0) }
+                do {
+                    if unusable { throw VideoError.invalidFrame }
+                    while true {
+                        let tHeader: Double, tRead: Double, seq: UInt64, mask: UInt64
+                        var strips = [Data]()
+                        if let plainSocket {
+                            let next = try await plainSocket.next()
+                            (tHeader, tRead, seq, mask, strips) = (next.header, next.read, next.number, next.mask, next.strips)
+                        } else if let frames {
+                            let next = try await frames.next()
+                            (tHeader, tRead, seq, mask, strips) = (next.header, next.read, next.number, next.mask, next.strips)
+                        } else {
+                            guard let input else { throw VideoError.invalidFrame }
+                            let header = try await input.read(20)
+                            tHeader = CACurrentMediaTime()
+                            seq = number(header, at: 4)
+                            mask = number(header, at: 12)
+                            guard header.prefix(4) == Data("DR20".utf8), mask != 0, mask & ~RetinaFrame.fullMask == 0 else {
+                                throw VideoError.invalidFrame
+                            }
+                            for _ in 0..<mask.nonzeroBitCount {
+                                let n = Int(number(try await input.read(4)) as UInt32)
+                                guard (1...RetinaFrame.stripBytes).contains(n) else { throw VideoError.invalidFrame }
+                                strips.append(try await input.read(n))
+                            }
+                            tRead = CACurrentMediaTime()
+                        }
+                        let frame = try RetinaFrame(number: seq, mask: mask, strips: strips)
+                        let path = socket?.currentPath
+                        // A plain-TCP session is only offered on a wired link (the viewer announces it there), so
+                        // the socket path, which has no NWPath to ask, is the cable unless it is a loopback test.
+                        let route0 =
+                            plainSocket != nil
+                            ? (plainSocket?.loopback == true ? "Loopback" : "Ethernet / Thunderbolt")
+                            : path?.usesInterfaceType(.loopback) == true
+                            ? "Loopback"
+                            : (path?.usesInterfaceType(.wiredEthernet) == true
+                                ? "Ethernet / Thunderbolt" : (path?.usesInterfaceType(.wifi) == true ? "Wi-Fi" : "IP"))
+                        if let gpuCodec, let presentGPU, RetinaVideoViewer.pipelinedAck {
+                            // Wait for the previous frame's decode (the serial decode queue drains up to here), queue
+                            // this one and acknowledge at once: the host sends the next frame while this one decodes.
+                            // A decode error cancels the socket, which ends this read loop.
+                            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                                decodeQueue.async { done.resume() }
+                            }
+                            if let error = decodeFailure.take() { throw error }
+                            // Acknowledge before queueing the decode, so the host starts the next frame now rather
+                            // than whenever this loop gets a core back from the LZ4 workers. TCP keeps it in order
+                            // and a failed send cancels the socket, which ends this loop.
+                            acknowledge(seq) { error in
+                                guard let error else { return }
+                                decodeFailure.set(error)  // keep the real cause; the cancel surfaces as ECANCELED
+                                cancelStream()
+                            }
+                            let bytes = strips.reduce(20) { $0 + 4 + $1.count }
+                            let route = route0 + " · GPU"
+                            let count = mask.nonzeroBitCount
+                            decodeQueue.async {
+                                do {
+                                    let decoded = try gpuCodec.decode(frame)
+                                    decoded.timing = RetinaTiming(header: tHeader, read: tRead, decoded: CACurrentMediaTime(),
+                                                                  strips: count)
+                                    DispatchQueue.main.async {
+                                        guard !state.isStopped else { return }
+                                        MainActor.assumeIsolated { presentGPU(decoded, bytes, route) }
+                                    }
+                                } catch {
+                                    decodeFailure.set(error)
+                                    cancelStream()
+                                }
+                            }
+                            continue
+                        }
+                        if let gpuCodec, let presentGPU {
+                            // GPU path: the frame is rebuilt in VRAM; the decoder blocks only on the pin of frame n-2
+                            // (released once that frame has been replaced on screen and its draw has completed).
+                            let decoded = try await withCheckedThrowingContinuation { done in
+                                decodeQueue.async { done.resume(with: Result { try gpuCodec.decode(frame) }) }
+                            }
+                            decoded.timing = RetinaTiming(header: tHeader, read: tRead, decoded: CACurrentMediaTime(),
+                                                          strips: mask.nonzeroBitCount)
+                            let bytes = strips.reduce(20) { $0 + 4 + $1.count }
+                            let route = route0 + " · GPU"
+                            if !RetinaVideoViewer.earlyAck {
+                                await presentGPU(decoded, bytes, route)
+                                try await acknowledged(seq)
+                                continue
+                            }
+                            DispatchQueue.main.async {
+                                guard !state.isStopped else { return }
+                                MainActor.assumeIsolated { presentGPU(decoded, bytes, route) }
+                            }
+                            try await acknowledged(seq)
+                            continue
+                        }
+                        let pixel = try codec.decode(frame)
+                        let tDecoded = CACurrentMediaTime()
+                        RetinaTiming.stamp(pixel, header: tHeader, read: tRead, decoded: tDecoded,
+                                           strips: mask.nonzeroBitCount)
+                        let route = route0
+                        let bytes = strips.reduce(20) { $0 + 4 + $1.count }
+                        if !RetinaVideoViewer.earlyAck {
+                            await present(pixel, bytes, route)
+                            try await acknowledged(seq)
+                            continue
+                        }
+                        // Acknowledge as soon as the frame is decoded, so the host sends the next one while this one
+                        // is drawn. The buffer stays pinned until its present has run: the decoder writes into it
+                        // again two frames later and waits for the pin (and the GPU copy) to clear first. Main-queue
+                        // FIFO keeps presents in frame order, which the surface's dirty-strip upload relies on.
+                        let token = CVBufferGetAttachment(pixel, RetinaFastDecoder.tokenKey, nil)?
+                            .takeUnretainedValue() as? RetinaFrameToken
+                        token?.begin()
+                        DispatchQueue.main.async {
+                            defer { token?.end() }
+                            guard !state.isStopped else { return }
+                            MainActor.assumeIsolated { present(pixel, bytes, route) }
+                        }
+                        try await acknowledged(seq)
+                    }
+                } catch {
+                    cancelStream()
+                    if state.finish() { failure(error) }
+                }
+            }
+        }
+        public func stop() {
+            _ = state.finish()
+            gpuCodec?.cancel()
+            conn?.cancel()
+            plainSocket?.cancel()
+        }
+        deinit { stop() }
+    }
+#endif

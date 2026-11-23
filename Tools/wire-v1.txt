@@ -1,0 +1,52 @@
+# Fixed v1 IDs and ordered payload fields. Never renumber a published case.
+1 connectionPreamble identity:bytes nonce:bytes ephemeralKey:bytes flags:uint
+2 computerGreeting identity:bytes name:string version:uint capabilities:uint
+3 joinHandshake nonceEcho:bytes signature:bytes admission:bytes
+4 joinNonce nonce:bytes
+5 healthBeat echo:uint sent:uint
+6 controlMessage action:string
+7 displayRequest actionToken:uint width:uint height:uint hdr:flag
+8 powerRequest awake:flag
+9 lockState locked:flag
+10 brightnessRequest level:real
+11 magnify x:real y:real scale:real
+12 compressedPicture codec:uint keyframe:flag configuration:bytes sample:bytes
+13 decodedFrameHeader width:uint height:uint scale:real colour:string
+14 frameStripe frame:uint index:uint count:uint body:bytes
+15 frameBodyChunk frame:uint offset:uint total:uint body:bytes
+16 frameStamps captured:uint encoded:uint sent:uint presented:uint
+17 pointerEvents action:uint x:real y:real button:uint deltaX:real deltaY:real
+18 keyboardMouseInput code:uint pressed:flag modifiers:uint layout:string
+19 penEvents x:real y:real pressure:real altitude:real azimuth:real action:uint
+20 cursorPosition x:real y:real visible:flag
+21 cursorShape hotX:real hotY:real png:bytes
+22 desktopInput enabled:flag
+23 touchDisplay id:uint phase:uint x:real y:real
+24 cameraMessage format:uint width:uint height:uint sample:bytes
+25 cameraFrameGathering active:flag
+26 cameraFormatRequest width:uint height:uint fps:uint
+27 cameraPermissionRequest enabled:flag
+28 microphonePermissionRequest enabled:flag
+29 soundWireImage sampleRate:uint channels:uint pcm:bytes
+30 filesRequest request:uint operation:uint path:string destination:string offset:uint length:uint content:bytes
+31 filesReply request:uint status:uint content:bytes
+32 fileRoot id:string name:string
+33 fileItem id:string parent:string name:string directory:flag size:uint
+34 fileContent offset:uint content:bytes
+35 fileVersion revision:uint
+36 filesChanged scope:string
+37 filesAsk root:string
+38 filesAccessState access:uint
+39 clipboardData type:string content:bytes
+40 clipboardItemType identifier:string
+41 clipboardState enabled:flag
+42 remoteAdvertisementRecord id:string name:string publicKey:bytes
+43 remoteLinkCandidateKind kind:uint
+44 remoteLinkCloseCode code:uint
+45 candidateUpdate host:string port:uint kind:uint
+46 pathCheckAction token:uint action:uint
+47 redirectRefusal reason:string
+48 filesHandshake version:uint challenge:bytes proof:bytes
+49 microphoneAudio sampleRate:uint channels:uint pcm:bytes
+50 tileUpdate frame:uint width:uint height:uint reset:flag blocks:bytes
+51 decoderOffer h264:flag hevc:flag bc7:flag

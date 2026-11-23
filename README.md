@@ -1,0 +1,118 @@
+# DualScreen
+
+**English** · [Português (Brasil)](README.pt-BR.md)
+
+DualScreen turns a second Mac, iPad or iPhone into a display for a Mac. Its main feature is a **lossless native-5K path** (5120 × 2880, 10-bit Display P3, byte-exact) for a 27-inch Retina 5K iMac connected to a MacBook over Thunderbolt Bridge. It also works over Wi-Fi with H.264/HEVC. No account, no subscription, no server in the normal path. The host creates an extended desktop by default; mirroring is a setting.
+
+> **License: source available, not open source.** MIT + Commons Clause. You can use, copy, modify and redistribute it, including inside a company, but you cannot sell it or sell a product or service whose value comes from it (hosting, consulting and support for a fee included). See [LICENSE](LICENSE) ([pt-BR summary](LICENSE.pt-BR.md)). Third-party components keep their own licenses: [NOTICE.md](NOTICE.md).
+
+## Status
+
+Developed and measured on **one pair of machines**: a MacBook Pro 16-inch (M4 Pro, macOS 15) as host and a 27-inch 5K iMac from 2017 (i5-7500, Radeon Pro 570, macOS 13) as viewer, joined by a Thunderbolt cable. Nothing else has been tested. The iOS app, the Finder and camera extensions, remote sessions through the relay and software updates are in the source but were not exercised in the work described below.
+
+### Measured: 5K host 0.5.9 + Legacy Display 0.9.9
+
+Real 1080p video re-timed to 60 fps and scaled to full-screen 5K by the system player layer, plus synthetic scenes; 5–9 seconds each, 3 runs per row after discarding the first run after the host starts. "To screen" is the viewer's own time from the frame header to the display, median.
+
+| Content | Frames per second | Frame size | To screen |
+|---|---|---|---|
+| 60 fps video, full screen (clip 1) | 59.5–59.9 | 13 MB | 17 ms |
+| 60 fps video, full screen (clip 2) | 59.7 | 5 MB | 12 ms |
+| Typing | 59.1–59.9 | under 1 MB | 12 ms |
+| Whole screen scrolling | 57.6–59.8 | | 14 ms |
+| Video in a window | 57.2–59.8 | | 15–16 ms |
+| Scrolling inside a window | 55.0–58.4 | | 14 ms |
+| Full-screen crossfade | 59.0–60.2 | | 24 ms |
+
+- **Lossless is checked, not assumed.** The encoder and decoder round trip was compared byte for byte over 336 frames in 16 workloads and 10 encoder configurations (host 0.5.8), and over 231 frames in 9 workloads and 4 configurations after the change-scan rule of 0.5.9. Decoded frames read back from the viewer's GPU were compared by CRC-32 with the frames the host offered in about 40 end-to-end runs of the real host and viewer code, most of them over the cable. No mismatch was found.
+- **The cable carries about 14 Gbit/s** with a plain TCP stream and about 9.6 Gbit/s with TLS, which is why the cable session uses plain TCP (see [Security](#security)). A 60 fps session held up to about 20 MB per frame on that cable; 24.5 MB frames gave 50 fps. That ceiling was measured without screen capture.
+- **Test scenes flatter the capture.** macOS made a change readable 3.5 ms after it on the full-screen test pattern and 10 ms on a real desktop with a large app window in front, with 3–5% of frames dropped by the system. Add about 6 ms to the times above for real use.
+- **The first run after the host starts loses 7–23% of frames** in every scenario, on every version tried. The cause is not known.
+- **Not measured:** other Macs, Wi-Fi sessions, iPad/iPhone, end-to-end latency from keypress to glass.
+
+How the 5K path works and every setting that changes it: [docs/5k-pipeline.md](docs/5k-pipeline.md).
+
+## Components
+
+| Part | Where | What it is |
+|---|---|---|
+| DualScreen | `Apps/DualScreen` | macOS 14+ app: share a desktop or receive one; menu-bar controls, window tools, recorder. |
+| DualScreen 5K Host | `Tools/stage-5k-host.sh` | The same app packaged menu-bar-only, with its own macOS permission entry, for the 5K setup. |
+| Legacy Display | `Apps/LegacyDisplay`, `Tools/package-legacy.py` | AppKit viewer for older Macs: native 5K lossless RGB10/P3, H.264/HEVC, independent cursor, system audio. Deployment target 10.15.7 (Intel) and 11.0 (Apple silicon). |
+| iOS display | `Tools/package-ios.py` | iPhone/iPad display with touch, Pencil, keyboard, optional camera and microphone. Needs Apple signing and provisioning to install. |
+| Extensions | `Apps/Extensions` | File Provider (Finder), virtual camera, virtual microphone driver ([GPL-3.0](Apps/Extensions/DualScreenSound)). |
+| Relay | `Relay` | Optional Node.js WebSocket relay for remote sessions. |
+
+Binaries are not stored in the repository: build them as described below. The Mac packages are development builds with ad hoc signatures. The camera system extension and Finder integration need a team-signed build with the right entitlements; the built-in file browser works without them. The optional virtual microphone installer restarts Core Audio when installed.
+
+## Start a local session
+
+1. On the sharing Mac, select **Computer** and **Start sharing**. Enable **Mirror the main display** first if you want to send the existing desktop. The host needs Screen Recording permission.
+2. On the receiving device, select **Display** and **Find a computer**. In Legacy Display, pick the host and click **Connect**. **Connect by address** takes the host address and the UDP port shown on the sharing Mac. A cable connection needs an IP interface, such as Thunderbolt Bridge.
+3. Compare the eight digits on both devices and click **Codes match** on each. Remembered peers use identities stored in the local Keychain.
+4. **Stop session** releases capture and the virtual display. **Forget all devices** clears trust and stored diagnostics. Keyboard/mouse control, clipboard, writable folders, camera, microphone and synchronized screen power are opt-in.
+
+For Finder or in-app file access, choose the folder on the device serving the files, then use **Shared files** on its peer to browse and download. Finder can also create, replace, rename and remove items when the folder owner enables writing. Clipboard transfer is explicit. Camera and microphone travel from Display to Computer; system audio travels from Computer to Display.
+
+**Capture & windows** has tiling, workspace save/restore, screenshots, annotation, OCR, MP4 and GIF recording, and a floating picture-in-picture window for the remote display. **Connection statistics** measures presented frames on the display and round-trip time with one local clock.
+
+## The 27-inch 5K iMac as a display
+
+1. Give the two Macs fixed addresses on the Thunderbolt Bridge (for example 10.77.0.1 and 10.77.0.2, /24), so IPv4 is up as soon as the cable is.
+2. Open **DualScreen 5K Host** on the sharing Mac and enable it in **Screen & System Audio Recording**; it has its own permission entry and preferences.
+3. Open Legacy Display on the iMac, select **Receive native 5K · Maximum quality** and connect. In the modern Mac viewer the option is in Settings. The profile creates an extended 2560 × 1440 desktop with a 5120 × 2880 backing image at 60 Hz. Under load it keeps the full-colour image and sends the newest capture. The compatible video mode stays available for earlier hosts.
+4. The viewer fills its screen. Press **I** for stream size, drawable size, 10-bit colour mode, route, received and presented frame rates and throughput; a 1:1 session reads **5120 × 2880 → 5120 × 2880**. If Bonjour picks another interface, enter the host's Thunderbolt Bridge address and the UDP port the host shows. An idle picture sends no video frames.
+5. The iMac draws the pointer locally. To use its keyboard and mouse on the host, enable **Allow paired device to control this desktop** in the host's Settings and **Accessibility** for the host under macOS **Privacy & Security**, reconnect the viewer, press **C** and click a host window to give it keyboard focus. The host's keyboard layout applies. **Control–Option–Esc** releases control; changing focus back to another iMac app also releases held input. **Esc** disconnects.
+
+## Build
+
+Requirements: macOS with Xcode (built here with Xcode 26.3, Swift 6.2), Python 3, and Node.js for the relay. The package targets macOS 14 and iOS 17. The Mac build resolves the pinned Sparkle package.
+
+```sh
+swift build -c release                        # libraries and command-line checks
+Tools/package-mac.sh                          # Mac app, ad hoc signed unless SIGN_IDENTITY is set
+python3 Tools/package-legacy.py               # Legacy Display for older Macs
+Tools/stage-5k-host.sh 0.5.9 25 /tmp/staged   # the 5K host, arm64, into the folder you give
+python3 Tools/package-ios.py                  # iOS archive, unsigned
+(cd Relay && npm ci && npm test)              # relay tests
+DUALSCREEN_NATIVE_CAPTURE=1 DUALSCREEN_RETINA_BENCH=1 DUALSCREEN_CABLE_BENCH=1 DUALSCREEN_GIGABYTE=1 swift test -c release
+python3 Tools/check-link.py
+python3 Tools/check-relay.py
+python3 Tools/check-video.py --with-files
+```
+
+`Tools/stage-5k-host.sh` without a destination replaces `dist/next`, the folder a running host would have been launched from. Always give a destination while a host is running. The test fixture generates its own moving 1080p picture.
+
+On a clean copy of this repository (23 Nov 2026, Xcode 26.3): `swift build -c release`, `Tools/stage-5k-host.sh`, `Tools/package-legacy.py` and the relay's `npm ci && npm test` all completed without errors; `swift test -c release` ran the Wire, Transport, Files and Media tests with 0 failures (3 optional tests skipped, one of them the paced native-5K benchmark). The switched checks (native capture, cable and gigabyte benches), `Tools/package-mac.sh`, `Tools/package-ios.py` and the three `Tools/check-*.py` scripts were not run on the clean copy.
+
+A Developer ID release needs `SIGN_IDENTITY`, `INSTALLER_IDENTITY`, `DEVELOPER_TEAM`, `NOTARY_PROFILE`, an increasing numeric `RELEASE_BUILD`, `UPDATE_FEED_URL` and `UPDATE_PUBLIC_KEY`, plus the profile names for the enabled capabilities in `DS_HOST_PROFILE_NAME`, `DS_FILES_PROFILE_NAME` and `DS_CAMERA_PROFILE_NAME`. The matching Sparkle Ed25519 private key stays in the Keychain (`SPARKLE_KEY_ACCOUNT` picks the account). `UPDATE_CHANNEL` accepts stable or beta, `UPDATE_HISTORY_DIR` can supply earlier release assets, and `FIRST_RELEASE=1` is for creating a new feed only. See `Tools/package-mac.sh`. The bundle identifiers are `net.dualscreen.*`: change them to ones you own before you distribute a build. The macOS virtual display uses a CoreGraphics interface found at runtime, so every new macOS version needs a test.
+
+## Remote sessions
+
+Remote access is in the source and was not tested for this release. A public port mapping, when you ask for one, uses the local gateway's DNS-SD NAT mapping service. For a relay session run `node Relay/server.mjs` from a checkout with the relay dependencies installed; it listens on loopback by default, and a public listener needs `RELAY_HOST`, `RELAY_PORT`, `RELAY_CERT` and `RELAY_KEY` (paths to the TLS certificate and key, kept outside the project). On Computer, use **Remote access** to create a room against the relay's base WSS URL and share the invitation with the display; both ends still verify the pairing code. File service discovery needs a local network. Automatic migration between a direct session and a relay is not done.
+
+## Security
+
+- **Pairing:** both devices show an eight-digit code to compare. Identities are kept in the Keychain. Control traffic uses encrypted KCP over UDP.
+- **The 5K pixel stream on a wired link is not encrypted.** When both ends are on a wired interface (Thunderbolt Bridge), the viewer and host agree to send the pixels over plain TCP. A random 32-byte secret, offered through the paired session, is sent first and the host adopts only the connection that presents it, but the frames themselves travel in the clear: anyone who can read that cable or interface can see the screen. To turn it off, run `defaults write net.dualscreen.retina5k.host retina.plainTCP -bool NO` on the host (or `net.dualscreen.legacydisplay` on the viewer). Sessions then use TLS, and the cable ceiling drops from about 14 to about 9.6 Gbit/s. The plain stream is only offered on a wired link.
+- **Control from the viewer is off by default** and needs both the host setting and macOS Accessibility.
+- **Builds are ad hoc signed.** macOS will ask you to confirm them. A re-signed build gets a new Keychain and privacy-permission identity unless it keeps the designated requirement that `Tools/stage-5k-host.sh` sets.
+- No security audit has been done.
+
+## Repository layout
+
+```
+Apps/      macOS app, Legacy Display, extensions, entitlements, artwork
+Sources/   Wire, Transport (KCP), Media (codecs, 5K pipeline, GPU decode), DesktopCapture,
+           SharedFiles, VirtualDisplay, RetinaLoop (loopback bench)
+Tests/     Wire, Transport, Media and Files tests, frozen wire fixtures
+Tools/     packaging, wire generator, checks
+Relay/     optional WebSocket relay
+docs/      the 5K pipeline, in English and Portuguese
+```
+
+The wire format is in [Tools/wire-v1.txt](Tools/wire-v1.txt) and [Tools/wire-values.md](Tools/wire-values.md), with frozen byte fixtures in [Tests/WireTests/Fixtures/v1.hex](Tests/WireTests/Fixtures/v1.hex).
+
+## Credits
+
+Parts of the design and code were drafted with Gemini and Claude and then reviewed, measured and adapted; source comments say so where it applies. Third-party components are listed in [NOTICE.md](NOTICE.md).

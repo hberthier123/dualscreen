@@ -1,0 +1,286 @@
+import Compression
+import Foundation
+
+/// One optional RGB10 strip record. Clean tiles are copied from the preceding frame.
+enum RetinaMotion {
+    typealias F = RetinaFrame
+    static let tag: UInt8 = 4
+    private static let tile = 128, tileBytes = tile * 4
+    private static let columns = F.width / tile, limit = 128, header = 21
+    private static let validBits = (UInt64(1) << columns) - 1
+
+    /// Retain all reference bytes for the complete synchronous worker group.
+    static func withRows<T>(_ strips: [Data], body: ([UnsafeRawPointer]) -> T) -> T {
+        guard strips.count == F.count else { return body([]) }
+        var rows = [UnsafeRawPointer]()
+        rows.reserveCapacity(F.height)
+        func pin(_ index: Int) -> T {
+            if index == strips.count { return body(rows) }
+            return strips[index].withUnsafeBytes { buffer in
+                let start = buffer.baseAddress!
+                for y in 0..<F.rows { rows.append(start.advanced(by: y * F.pitch)) }
+                return pin(index + 1)
+            }
+        }
+        return pin(0)
+    }
+
+    fileprivate struct Offset: Hashable {
+        var x = 0, y = 0
+    }
+
+    /// What a motion record is decided on before any residual is computed: the offset, and per tile whether it is an
+    /// exact copy of the old frame at that offset or in place.
+    struct Plan {
+        fileprivate let offset: Offset, shiftedExact: UInt64, stationaryExact: UInt64
+        /// Tiles the record would carry as residuals (the count `dirtyTiles(_:)` reads back from the record).
+        var dirtyTiles: Int { RetinaMotion.columns - (shiftedExact | stationaryExact).nonzeroBitCount }
+    }
+
+    // Matching uses colour distance. WindowServer can dither the same source pixel
+    // differently at two screen coordinates. Reconstruction still uses its exact bits.
+    private static func error(_ a: UInt32, _ b: UInt32) -> Int {
+        let blue = abs(Int(a & 1023) - Int(b & 1023))
+        let green = abs(Int((a >> 10) & 1023) - Int((b >> 10) & 1023))
+        let red = abs(Int((a >> 20) & 1023) - Int((b >> 20) & 1023))
+        return min(128, red + green + blue)
+    }
+
+    private static func estimate(_ src: UnsafeRawPointer, _ top: Int, _ rows: [UnsafeRawPointer]) -> Offset {
+        var anchors = [(x: Int, y: Int, value: UInt32)](), stationary = 0
+        for col in 0..<columns {
+            for point in [(29, 9), (77, 24), (49, 41), (105, 54)] {
+                let x = col * tile + point.0, y = top + point.1
+                let v = src.loadUnaligned(fromByteOffset: point.1 * F.pitch + x * 4, as: UInt32.self)
+                let cost = error(v, rows[y].loadUnaligned(fromByteOffset: x * 4, as: UInt32.self))
+                if cost == 0 { continue }
+                anchors.append((x, y, v))
+                stationary += cost
+            }
+        }
+        guard !anchors.isEmpty else { return Offset() }
+        var best = Offset(), bestCost = stationary
+        func consider(_ offset: Offset) {
+            guard top + offset.y >= 0, top + offset.y + F.rows <= F.height else { return }
+            var cost = 0
+            for a in anchors {
+                let x = a.x + offset.x
+                if x < 0 || x >= F.width { cost += 128 }
+                else { cost += error(a.value, rows[a.y + offset.y].loadUnaligned(fromByteOffset: x * 4, as: UInt32.self)) }
+                if cost >= bestCost { return }
+            }
+            bestCost = cost
+            best = offset
+        }
+        for n in 1...limit {
+            consider(Offset(y: n))
+            consider(Offset(y: -n))
+            consider(Offset(x: n))
+            consider(Offset(x: -n))
+            if bestCost == 0 { break }
+        }
+        return bestCost * 10 <= stationary * 9 ? best : Offset()
+    }
+
+    /// Bitmask of tiles that `offset` reproduces exactly (only tiles whose shifted source fits on screen).
+    private static func exactMask(_ src: UnsafeRawPointer, _ top: Int, _ rows: [UnsafeRawPointer], _ offset: Offset) -> UInt64 {
+        guard offset.x != 0 || offset.y != 0 else { return 0 }
+        var mask: UInt64 = 0
+        for col in 0..<columns {
+            let left = col * tile
+            guard left + offset.x >= 0, left + offset.x + tile <= F.width else { continue }
+            let current = src.advanced(by: left * 4)
+            if (0..<F.rows).allSatisfy({ y in
+                memcmp(current + y * F.pitch, rows[top + offset.y + y] + (left + offset.x) * 4, tileBytes) == 0
+            }) { mask |= UInt64(1) << col }
+        }
+        return mask
+    }
+
+    private static func useOffset(_ offset: Offset, _ col: Int, _ top: Int, _ src: UnsafeRawPointer,
+                                  _ rows: [UnsafeRawPointer]) -> Bool {
+        let left = col * tile
+        guard (offset.x != 0 || offset.y != 0), left + offset.x >= 0,
+            left + offset.x + tile <= F.width else { return false }
+        var score = 0
+        for y in [3, 31, 60] {
+            for x in [left + 7, left + 61, left + 119] {
+                let p = src.loadUnaligned(fromByteOffset: y * F.pitch + x * 4, as: UInt32.self)
+                let old = rows[top + y].loadUnaligned(fromByteOffset: x * 4, as: UInt32.self)
+                let moved = rows[top + y + offset.y].loadUnaligned(fromByteOffset: (x + offset.x) * 4, as: UInt32.self)
+                score += error(p, old) - error(p, moved)
+            }
+        }
+        return score > 0
+    }
+
+    /// Per-strip offset estimate, exposed so the encoder can vote on one frame-wide scroll vector.
+    static func estimateOffset(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer]) -> (x: Int, y: Int) {
+        guard !rows.isEmpty else { return (0, 0) }
+        let o = estimate(src, index * F.rows, rows)
+        return (o.x, o.y)
+    }
+
+    /// The plan for a strip, or nil when a motion record has nothing to offer (no motion and no unchanged tile: a
+    /// space switch or full repaint; the record would be all residual).
+    /// `hint` is the frame's dominant scroll vector: a strip whose own estimate landed on flat colour or a repeating
+    /// pattern still finds the real motion, because the candidate with more exact tiles wins. `estimated` reuses the
+    /// encoder's vote for this strip.
+    static func plan(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer], hint: (x: Int, y: Int)? = nil,
+                     estimated: (x: Int, y: Int)? = nil) -> Plan? {
+        guard !rows.isEmpty else { return nil }
+        let top = index * F.rows
+        var offset = estimated.map { Offset(x: $0.x, y: $0.y) } ?? estimate(src, top, rows)
+        var shiftedExact = exactMask(src, top, rows, offset)
+        if let hint, hint.x != offset.x || hint.y != offset.y, hint.x == 0 || hint.y == 0,
+           abs(hint.x) <= limit, abs(hint.y) <= limit, top + hint.y >= 0, top + hint.y + F.rows <= F.height {
+            let candidate = Offset(x: hint.x, y: hint.y)
+            let mask = exactMask(src, top, rows, candidate)
+            if mask.nonzeroBitCount > shiftedExact.nonzeroBitCount {
+                offset = candidate
+                shiftedExact = mask
+            }
+        }
+        var stationaryExact: UInt64 = 0
+        for col in 0..<columns where shiftedExact & (UInt64(1) << col) == 0 {
+            let left = col * tile
+            if (0..<F.rows).allSatisfy({ y in
+                memcmp(src + y * F.pitch + left * 4, rows[top + y] + left * 4, tileBytes) == 0
+            }) { stationaryExact |= UInt64(1) << col }
+        }
+        if offset.x == 0, offset.y == 0, stationaryExact == 0 { return nil }
+        return Plan(offset: offset, shiftedExact: shiftedExact, stationaryExact: stationaryExact)
+    }
+
+    /// Store wrapping packed-word residuals only for tiles differing from their prediction.
+    /// The record is compressed into `output` (reused scratch) and copied out at its final size, so no strip-sized
+    /// buffer is allocated per call.
+    static func encode(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer], scratch: inout Data,
+                       output: inout Data, hint: (x: Int, y: Int)? = nil, estimated: (x: Int, y: Int)? = nil) -> Data? {
+        guard let plan = plan(src, index: index, rows: rows, hint: hint, estimated: estimated) else { return nil }
+        return encode(src, index: index, rows: rows, plan: plan, scratch: &scratch, output: &output)
+    }
+
+    static func encode(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer], plan: Plan, scratch: inout Data,
+                       output: inout Data) -> Data? {
+        let top = index * F.rows
+        var offset = plan.offset
+        let shiftedExact = plan.shiftedExact, stationaryExact = plan.stationaryExact
+        let canShift = offset.x != 0 || offset.y != 0
+        var moved: UInt64 = 0, dirty: UInt64 = 0
+        let count = scratch.withUnsafeMutableBytes { (tmp: UnsafeMutableRawBufferPointer) -> Int in
+            var size = 0
+            for col in 0..<columns {
+                let bit = UInt64(1) << col
+                let left = col * tile
+                let fits = canShift && left + offset.x >= 0 && left + offset.x + tile <= F.width
+                // An exact copy wins either way. The 9-point vote in useOffset misses tiles whose samples land on
+                // flat colour, which turned clean scrolled tiles into full residual tiles (~8 KB per strip live).
+                var shift = false, exact = false
+                if shiftedExact & bit != 0 {
+                    shift = true
+                    exact = true
+                } else if stationaryExact & bit != 0 {
+                    exact = true
+                } else {
+                    shift = fits && useOffset(offset, col, top, src, rows)
+                }
+                if shift { moved |= bit }
+                if exact { continue }
+                let x = col * tile, from = x + (shift ? offset.x : 0), y0 = top + (shift ? offset.y : 0)
+                let current = src.advanced(by: x * 4)
+                dirty |= bit
+                for y in 0..<F.rows {
+                    let a = current + y * F.pitch, b = rows[y0 + y] + from * 4
+                    let out = tmp.baseAddress! + size
+                    for n in stride(from: 0, to: tileBytes, by: 16) {
+                        let diff = a.loadUnaligned(fromByteOffset: n, as: SIMD4<UInt32>.self)
+                            &- b.loadUnaligned(fromByteOffset: n, as: SIMD4<UInt32>.self)
+                        out.storeBytes(of: diff, toByteOffset: n, as: SIMD4<UInt32>.self)
+                    }
+                    size += tileBytes
+                }
+            }
+            return size
+        }
+        if moved == 0 {
+            if dirty == validBits { return nil }
+            offset = Offset()
+        }
+        let capacity = header + min(count + count / 128 + 64, F.stripBytes - header - 1)
+        if output.count < capacity { output.count = capacity }
+        let written = output.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) -> Int in
+            dst[0] = tag
+            dst.storeBytes(of: Int16(offset.x).bigEndian, toByteOffset: 1, as: Int16.self)
+            dst.storeBytes(of: Int16(offset.y).bigEndian, toByteOffset: 3, as: Int16.self)
+            dst.storeBytes(of: moved.bigEndian, toByteOffset: 5, as: UInt64.self)
+            dst.storeBytes(of: dirty.bigEndian, toByteOffset: 13, as: UInt64.self)
+            guard count > 0 else { return 0 }
+            return scratch.withUnsafeBytes { src in
+                compression_encode_buffer(dst.bindMemory(to: UInt8.self).baseAddress! + header, capacity - header,
+                    src.bindMemory(to: UInt8.self).baseAddress!, count, nil, COMPRESSION_LZ4)
+            }
+        }
+        // Fall back to the existing strip modes if this record would exceed the framing limit.
+        if count > 0 && written == 0 { return nil }
+        // Copy out exactly the record: a prefix slice would share `output` and force a full copy on its next reuse.
+        return output.withUnsafeBytes { copiedData($0.baseAddress!, count: header + written) }
+    }
+
+    /// Dirty-tile count of an encoded motion record (header field), for the encoder's keep-or-retry decision.
+    static func dirtyTiles(_ record: Data) -> Int {
+        guard record.count >= header, record.first == tag else { return columns }
+        return record.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: 13, as: UInt64.self)) }
+            .nonzeroBitCount
+    }
+
+    static func decode(_ input: UnsafeRawBufferPointer, index: Int, prior: UnsafeRawPointer,
+                       priorPitch: Int, dst: UnsafeMutableRawPointer, pitch: Int, scratch: inout Data) throws {
+        guard input.count >= header else { throw VideoError.invalidFrame }
+        let dx = Int(Int16(bigEndian: input.loadUnaligned(fromByteOffset: 1, as: Int16.self)))
+        let dy = Int(Int16(bigEndian: input.loadUnaligned(fromByteOffset: 3, as: Int16.self)))
+        let moved = UInt64(bigEndian: input.loadUnaligned(fromByteOffset: 5, as: UInt64.self))
+        let dirty = UInt64(bigEndian: input.loadUnaligned(fromByteOffset: 13, as: UInt64.self))
+        let top = index * F.rows
+        guard (moved | dirty) & ~validBits == 0, abs(dx) <= limit, abs(dy) <= limit, dx == 0 || dy == 0,
+            (dx == 0 && dy == 0) == (moved == 0), top + dy >= 0, top + dy + F.rows <= F.height,
+            dx >= 0 || moved & 1 == 0, dx <= 0 || moved & (1 << (columns - 1)) == 0
+        else { throw VideoError.invalidFrame }
+        let count = dirty.nonzeroBitCount * tileBytes * F.rows
+        try scratch.withUnsafeMutableBytes { tmp in
+            if count == 0 {
+                guard input.count == header else { throw VideoError.invalidFrame }
+            } else {
+                guard input.count > header, compression_decode_buffer(tmp.bindMemory(to: UInt8.self).baseAddress!,
+                    count + 1, input.bindMemory(to: UInt8.self).baseAddress! + header, input.count - header,
+                    nil, COMPRESSION_LZ4) == count else { throw VideoError.invalidFrame }
+            }
+            var consumed = 0, col = 0
+            while col < columns {
+                let bit = UInt64(1) << col, shift = moved & bit != 0
+                let x = col * tile, from = x + (shift ? dx : 0), y0 = top + (shift ? dy : 0)
+                if dirty & bit == 0 {
+                    var end = col + 1
+                    while end < columns, dirty & (1 << end) == 0, (moved & (1 << end) != 0) == shift { end += 1 }
+                    let length = (end - col) * tileBytes
+                    for y in 0..<F.rows {
+                        memcpy(dst + y * pitch + x * 4, prior + (y0 + y) * priorPitch + from * 4, length)
+                    }
+                    col = end
+                } else {
+                    for y in 0..<F.rows {
+                        let base = prior + (y0 + y) * priorPitch + from * 4
+                        let residual = tmp.baseAddress! + consumed, out = dst + y * pitch + x * 4
+                        for n in stride(from: 0, to: tileBytes, by: 16) {
+                            let value = residual.loadUnaligned(fromByteOffset: n, as: SIMD4<UInt32>.self)
+                                &+ base.loadUnaligned(fromByteOffset: n, as: SIMD4<UInt32>.self)
+                            out.storeBytes(of: value, toByteOffset: n, as: SIMD4<UInt32>.self)
+                        }
+                        consumed += tileBytes
+                    }
+                    col += 1
+                }
+            }
+        }
+    }
+}
