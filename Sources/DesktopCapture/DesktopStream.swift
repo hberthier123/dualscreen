@@ -51,6 +51,7 @@
         public private(set) var canvas = CGSize(width: 1920, height: 1080)
         public private(set) var displayID: CGDirectDisplayID = 0
         private var screen: DSMonitor?
+        @MainActor private var displayClock: VirtualDisplayClock?
         private var screenSpec = (width: 0, height: 0, retina: false)
         private var stream: SCStream?
         private var configuration: SCStreamConfiguration?
@@ -138,6 +139,9 @@
             screen = pendingScreen
             stream = active
             configuration = settings
+            if retina && fps == 60 {
+                await MainActor.run { displayClock = VirtualDisplayClock(displayID: displayID) }
+            }
         }
         /// Switch the 5K capture between 10-bit and 8-bit on the running stream: same virtual display, no restart.
         /// Frames already queued keep the old format, so consumers must check each buffer's pixel format.
@@ -165,6 +169,10 @@
             depth8 = value
         }
         public func stop() async {
+            await MainActor.run {
+                displayClock?.close()
+                displayClock = nil
+            }
             if let stream { try? await stream.stopCapture() }
             stream = nil
             configuration = nil

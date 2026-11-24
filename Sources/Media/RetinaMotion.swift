@@ -1,3 +1,4 @@
+import CRetinaPhoto
 import Compression
 import Foundation
 
@@ -46,7 +47,13 @@ enum RetinaMotion {
         return min(128, red + green + blue)
     }
 
-    private static func estimate(_ src: UnsafeRawPointer, _ top: Int, _ rows: [UnsafeRawPointer]) -> Offset {
+    /// `guesses`: offsets that are likely this time (the scrolls of the last frames). They only save work: each is
+    /// one of the candidates of the search below, so the best candidate costs no more than a guess does, and with
+    /// that bound a candidate that cannot win is dropped after a few anchors instead of most of them. The search,
+    /// its order and its ties are untouched, so the result is the same with or without guesses. A page scrolling 48
+    /// rows a frame used to cost 190 candidates of about a hundred anchors each before the right one came up.
+    private static func estimate(_ src: UnsafeRawPointer, _ top: Int, _ rows: [UnsafeRawPointer],
+                                 guesses: [(x: Int, y: Int)] = []) -> Offset {
         var anchors = [(x: Int, y: Int, value: UInt32)](), stationary = 0
         for col in 0..<columns {
             for point in [(29, 9), (77, 24), (49, 41), (105, 54)] {
@@ -60,16 +67,27 @@ enum RetinaMotion {
         }
         guard !anchors.isEmpty else { return Offset() }
         var best = Offset(), bestCost = stationary
-        func consider(_ offset: Offset) {
-            guard top + offset.y >= 0, top + offset.y + F.rows <= F.height else { return }
+        /// Cost of a candidate, or nil as soon as it reaches `stop`.
+        func cost(of offset: Offset, below stop: Int) -> Int? {
             var cost = 0
             for a in anchors {
                 let x = a.x + offset.x
                 if x < 0 || x >= F.width { cost += 128 }
                 else { cost += error(a.value, rows[a.y + offset.y].loadUnaligned(fromByteOffset: x * 4, as: UInt32.self)) }
-                if cost >= bestCost { return }
+                if cost >= stop { return nil }
             }
-            bestCost = cost
+            return cost
+        }
+        // One more than the cheapest guess: a candidate at or above it is not the minimum.
+        var bound = Int.max
+        for guess in guesses where (guess.x == 0) != (guess.y == 0) && abs(guess.x) <= limit && abs(guess.y) <= limit
+            && top + guess.y >= 0 && top + guess.y + F.rows <= F.height {
+            if let known = cost(of: Offset(x: guess.x, y: guess.y), below: min(bestCost, bound)) { bound = known + 1 }
+        }
+        func consider(_ offset: Offset) {
+            guard top + offset.y >= 0, top + offset.y + F.rows <= F.height else { return }
+            guard let found = cost(of: offset, below: min(bestCost, bound)) else { return }
+            bestCost = found
             best = offset
         }
         for n in 1...limit {
@@ -82,19 +100,26 @@ enum RetinaMotion {
         return bestCost * 10 <= stationary * 9 ? best : Offset()
     }
 
+    /// Tiles among `candidates` of the strip at `src` that equal, byte for byte, the old picture `offset` away
+    /// (`retina_tiles_equal`: one sweep in address order).
+    private static func equalTiles(_ src: UnsafeRawPointer, _ top: Int, _ rows: [UnsafeRawPointer], _ offset: Offset,
+                                   _ candidates: UInt64) -> UInt64 {
+        guard candidates != 0 else { return 0 }
+        return rows.withUnsafeBufferPointer { all in
+            (all.baseAddress! + top + offset.y).withMemoryRebound(to: UnsafeRawPointer?.self, capacity: F.rows) {
+                retina_tiles_equal(src, F.pitch, $0, offset.x * 4, F.rows, tileBytes, candidates)
+            }
+        }
+    }
+
     /// Bitmask of tiles that `offset` reproduces exactly (only tiles whose shifted source fits on screen).
     private static func exactMask(_ src: UnsafeRawPointer, _ top: Int, _ rows: [UnsafeRawPointer], _ offset: Offset) -> UInt64 {
         guard offset.x != 0 || offset.y != 0 else { return 0 }
-        var mask: UInt64 = 0
-        for col in 0..<columns {
-            let left = col * tile
-            guard left + offset.x >= 0, left + offset.x + tile <= F.width else { continue }
-            let current = src.advanced(by: left * 4)
-            if (0..<F.rows).allSatisfy({ y in
-                memcmp(current + y * F.pitch, rows[top + offset.y + y] + (left + offset.x) * 4, tileBytes) == 0
-            }) { mask |= UInt64(1) << col }
+        var candidates: UInt64 = 0
+        for col in 0..<columns where col * tile + offset.x >= 0 && col * tile + offset.x + tile <= F.width {
+            candidates |= UInt64(1) << col
         }
-        return mask
+        return equalTiles(src, top, rows, offset, candidates)
     }
 
     private static func useOffset(_ offset: Offset, _ col: Int, _ top: Int, _ src: UnsafeRawPointer,
@@ -115,9 +140,10 @@ enum RetinaMotion {
     }
 
     /// Per-strip offset estimate, exposed so the encoder can vote on one frame-wide scroll vector.
-    static func estimateOffset(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer]) -> (x: Int, y: Int) {
+    static func estimateOffset(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer],
+                               guesses: [(x: Int, y: Int)] = []) -> (x: Int, y: Int) {
         guard !rows.isEmpty else { return (0, 0) }
-        let o = estimate(src, index * F.rows, rows)
+        let o = estimate(src, index * F.rows, rows, guesses: guesses)
         return (o.x, o.y)
     }
 
@@ -132,7 +158,8 @@ enum RetinaMotion {
         let top = index * F.rows
         var offset = estimated.map { Offset(x: $0.x, y: $0.y) } ?? estimate(src, top, rows)
         var shiftedExact = exactMask(src, top, rows, offset)
-        if let hint, hint.x != offset.x || hint.y != offset.y, hint.x == 0 || hint.y == 0,
+        // With every tile already an exact copy the hint has nothing to add (it only wins with more exact tiles).
+        if shiftedExact != validBits, let hint, hint.x != offset.x || hint.y != offset.y, hint.x == 0 || hint.y == 0,
            abs(hint.x) <= limit, abs(hint.y) <= limit, top + hint.y >= 0, top + hint.y + F.rows <= F.height {
             let candidate = Offset(x: hint.x, y: hint.y)
             let mask = exactMask(src, top, rows, candidate)
@@ -141,13 +168,7 @@ enum RetinaMotion {
                 shiftedExact = mask
             }
         }
-        var stationaryExact: UInt64 = 0
-        for col in 0..<columns where shiftedExact & (UInt64(1) << col) == 0 {
-            let left = col * tile
-            if (0..<F.rows).allSatisfy({ y in
-                memcmp(src + y * F.pitch + left * 4, rows[top + y] + left * 4, tileBytes) == 0
-            }) { stationaryExact |= UInt64(1) << col }
-        }
+        let stationaryExact = equalTiles(src, top, rows, Offset(), validBits & ~shiftedExact)
         if offset.x == 0, offset.y == 0, stationaryExact == 0 { return nil }
         return Plan(offset: offset, shiftedExact: shiftedExact, stationaryExact: stationaryExact)
     }
@@ -156,13 +177,14 @@ enum RetinaMotion {
     /// The record is compressed into `output` (reused scratch) and copied out at its final size, so no strip-sized
     /// buffer is allocated per call.
     static func encode(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer], scratch: inout Data,
-                       output: inout Data, hint: (x: Int, y: Int)? = nil, estimated: (x: Int, y: Int)? = nil) -> Data? {
+                       output: inout Data, hint: (x: Int, y: Int)? = nil, estimated: (x: Int, y: Int)? = nil,
+                       lz4Scratch: UnsafeMutableRawPointer? = nil) -> Data? {
         guard let plan = plan(src, index: index, rows: rows, hint: hint, estimated: estimated) else { return nil }
-        return encode(src, index: index, rows: rows, plan: plan, scratch: &scratch, output: &output)
+        return encode(src, index: index, rows: rows, plan: plan, scratch: &scratch, output: &output, lz4Scratch: lz4Scratch)
     }
 
     static func encode(_ src: UnsafeRawPointer, index: Int, rows: [UnsafeRawPointer], plan: Plan, scratch: inout Data,
-                       output: inout Data) -> Data? {
+                       output: inout Data, lz4Scratch: UnsafeMutableRawPointer? = nil) -> Data? {
         let top = index * F.rows
         var offset = plan.offset
         let shiftedExact = plan.shiftedExact, stationaryExact = plan.stationaryExact
@@ -218,7 +240,7 @@ enum RetinaMotion {
             guard count > 0 else { return 0 }
             return scratch.withUnsafeBytes { src in
                 compression_encode_buffer(dst.bindMemory(to: UInt8.self).baseAddress! + header, capacity - header,
-                    src.bindMemory(to: UInt8.self).baseAddress!, count, nil, COMPRESSION_LZ4)
+                    src.bindMemory(to: UInt8.self).baseAddress!, count, lz4Scratch, COMPRESSION_LZ4)
             }
         }
         // Fall back to the existing strip modes if this record would exceed the framing limit.

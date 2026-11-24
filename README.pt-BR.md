@@ -10,24 +10,35 @@ O DualScreen transforma um segundo Mac, iPad ou iPhone em tela para um Mac. O re
 
 Desenvolvido e medido em **um único par de máquinas**: um MacBook Pro de 16 polegadas (M4 Pro, macOS 15) como host e um iMac 5K de 27 polegadas de 2017 (i5-7500, Radeon Pro 570, macOS 13) como visualizador, ligados por um cabo Thunderbolt. Nada além disso foi testado. O app iOS, as extensões do Finder e da câmera, as sessões remotas pelo relay e as atualizações de software estão no código, mas não foram exercitados no trabalho descrito abaixo.
 
-### Medido: host 5K 0.5.9 + Legacy Display 0.9.9
+### Medido: host 5K 0.7.10 + Legacy Display 0.11.6
 
-Vídeo real em 1080p, reajustado para 60 fps e ampliado para 5K em tela cheia pela camada de player do sistema, mais cenas sintéticas; 5 a 9 segundos cada, 3 execuções por linha, depois de descartar a primeira execução após o início do host. "Até a tela" é o tempo do próprio visualizador, do cabeçalho do quadro até o display, mediana.
+Medido no par acima (MacBook Pro M4 Pro → iMac 5K 2017 via Thunderbolt Bridge, TCP simples, `RGB8`, `smart420LowBandwidth`, `present.vsync` desligado). Em uso real de área de trabalho (`Host.log` + `LegacyDisplay.log`), o atraso total fica em **6,3–6,6 ms p50** (2,5–2,6 ms no host + 3,9 ms no display, 0,2 ms na GPU do iMac, 2,4–3,5 ms ao acordar do ocioso).
 
-| Conteúdo | Quadros por segundo | Tamanho do quadro | Até a tela |
+Benchmarks com ritmo real no host (M4 Pro, `RETINA_GPU_MODE=adaptive`):
+
+| Carga | Codificação host p50 / p95 | CPU do host (1 núcleo) | Caminho |
 |---|---|---|---|
-| Vídeo de 60 fps em tela cheia (clipe 1) | 59,5–59,9 | 13 MB | 17 ms |
-| Vídeo de 60 fps em tela cheia (clipe 2) | 59,7 | 5 MB | 12 ms |
-| Digitação | 59,1–59,9 | menos de 1 MB | 12 ms |
-| Tela inteira rolando | 57,6–59,8 | | 14 ms |
-| Vídeo em janela | 57,2–59,8 | | 15–16 ms |
-| Rolagem dentro de uma janela | 55,0–58,4 | | 14 ms |
-| Crossfade em tela cheia | 59,0–60,2 | | 24 ms |
+| Parado 60 Hz | 1,32 / 1,75 ms | 15,3% | Híbrido (CPU) |
+| Digitação 60 Hz | 1,72 / 2,55 ms | 19,8% | Híbrido (CPU) |
+| Digitação 2 Hz (acordando) | 1,71–4,48 ms | 1,5% | Híbrido (CPU) |
+| Área de trabalho (9 faixas, 20 Hz) | 4,99 / 6,42 ms | 1,9% | Híbrido (GPU) |
+| Rolagem em tela cheia 60 Hz | 4,87 / 7,63 ms | 11,2% | Híbrido (GPU) |
+| Vídeo 1080p em janela 60 Hz | 4,21 / 8,87 ms | 4,7% | Híbrido (GPU, Tag 9 por tiles) |
+| Vídeo 5K em tela cheia 60 Hz | 6,46 / 10,22 ms | 4,3% | Híbrido (GPU, Tag 9 4:2:0) |
 
-- **Sem perdas é verificado, não suposto.** O ciclo codificador → decodificador foi comparado byte a byte em 336 quadros, 16 cargas e 10 configurações do codificador (host 0.5.8), e em 231 quadros, 9 cargas e 4 configurações depois da regra de varredura de mudanças do 0.5.9. Quadros decodificados e lidos de volta da GPU do visualizador foram comparados por CRC-32 com os quadros oferecidos pelo host em cerca de 40 execuções de ponta a ponta com o código real do host e do visualizador, a maioria pelo cabo. Nenhuma diferença foi encontrada.
-- **O cabo carrega cerca de 14 Gbit/s** com TCP simples e cerca de 9,6 Gbit/s com TLS; por isso a sessão pelo cabo usa TCP simples (veja [Segurança](#segurança)). Uma sessão de 60 fps aguentou até cerca de 20 MB por quadro nesse cabo; quadros de 24,5 MB deram 50 fps. Esse teto foi medido sem captura de tela.
-- **As cenas de teste favorecem a captura.** O macOS tornou uma mudança legível 3,5 ms depois dela no padrão de teste em tela cheia e 10 ms numa área de trabalho real com uma janela grande na frente, com 3–5% dos quadros descartados pelo sistema. Some cerca de 6 ms aos tempos acima para o uso real.
-- **A primeira execução depois que o host inicia perde de 7 a 23% dos quadros** em todos os cenários e em todas as versões testadas. A causa não é conhecida.
+Decodificação na GPU + apresentação por blit apenas de faixas alteradas no iMac 2017 (Radeon Pro 570, 2 superfícies `IOSurface` recicladas, leitura de volta bit a bit):
+
+| Carga | Decodificação + Apresentação p50 / p95 | GPU Present p50 |
+|---|---|---|
+| Digitação 10 Hz (clocks ociosos) | 1,00 / 1,23 ms | 0,23 ms |
+| Digitação 60 Hz | 0,22 / 1,74 ms | 0,06 ms |
+| Área de trabalho 9 faixas 15 Hz (ocioso) | 2,96 / 5,05 ms | 0,75 ms |
+| Área de trabalho 9 faixas 60 Hz | 1,95 / 2,38 ms | 0,55 ms |
+| Rolagem em tela cheia 60 Hz | 4,74 ms | 2,49 ms |
+| Vídeo 5K em tela cheia 60 Hz | 6,51 / 6,80 ms | 2,49 ms |
+
+- **Exatidão bit a bit e nitidez de texto são verificadas, não supostas.** Todos os 57 testes de release (`swift test -c release`, 3 benchmarks opcionais ignorados, 0 falhas) validam paridade bit a bit entre `RetinaDecoder`, `RetinaFastDecoder`, `RetinaGPUDecoder` e `RetinaGPUPresenter`, preservação 4:4:4 sem perdas de texto/UI nos modos Smart (`smart422`, `smart420`, `smart420LowBandwidth`) e zero deriva entre trocas ao vivo de CPU↔GPU e modo de qualidade.
+- **O cabo carrega cerca de 14 Gbit/s** com TCP simples e cerca de 9,6 Gbit/s com TLS; por isso a sessão pelo cabo usa TCP simples (veja [Segurança](#segurança)).
 - **Não medido:** outros Macs, sessões por Wi-Fi, iPad/iPhone, latência de ponta a ponta entre a tecla e o vidro.
 
 Como o caminho 5K funciona e todas as opções que o alteram: [docs/5k-pipeline.pt-BR.md](docs/5k-pipeline.pt-BR.md).
@@ -72,7 +83,7 @@ Requisitos: macOS com Xcode (compilado aqui com Xcode 26.3, Swift 6.2), Python 3
 swift build -c release                        # bibliotecas e verificações de linha de comando
 Tools/package-mac.sh                          # app para Mac, assinatura ad hoc se SIGN_IDENTITY não estiver definido
 python3 Tools/package-legacy.py               # Legacy Display para Macs antigos
-Tools/stage-5k-host.sh 0.5.9 25 /tmp/staged   # o host 5K, arm64, na pasta indicada
+Tools/stage-5k-host.sh 0.7.10 40 /tmp/staged  # o host 5K, arm64, na pasta indicada
 python3 Tools/package-ios.py                  # arquivo iOS, sem assinatura
 (cd Relay && npm ci && npm test)              # testes do relay
 DUALSCREEN_NATIVE_CAPTURE=1 DUALSCREEN_RETINA_BENCH=1 DUALSCREEN_CABLE_BENCH=1 DUALSCREEN_GIGABYTE=1 swift test -c release

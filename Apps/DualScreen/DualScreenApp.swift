@@ -1,4 +1,5 @@
 import Combine
+import Media
 import SwiftUI
 
 @main
@@ -105,9 +106,36 @@ struct DualScreenApp: App {
                 $0.isVisible && $0.identifier?.rawValue.hasPrefix("workspace") == true
             }) {
                 window.makeKeyAndOrderFront(nil)
+                window.orderFrontRegardless()
+                session.publishLiveMetrics()
             } else {
                 openWorkspace?()
             }
+        }
+        /// Settings from the menu-bar item. `SettingsLink` opens the window without activating a menu-bar-only app,
+        /// so it lands behind the window of whichever app is active, and once it is buried there choosing Settings
+        /// again changes nothing: with no Dock icon and no entry in the app switcher, it cannot be reached at all.
+        /// Here the app is activated and the window brought forward every time, and it floats above other apps'
+        /// windows for as long as it is open, so losing the activation again cannot hide it.
+        func showSettings(_ open: () -> Void) {
+            NSApp.activate(ignoringOtherApps: true)
+            open()
+            raiseSettings(attempt: 0)
+        }
+        private func raiseSettings(attempt: Int) {
+            guard let window = NSApp.windows.first(where: { $0.identifier?.rawValue.contains("Settings") == true }) else {
+                // SwiftUI creates the window on a later turn of the run loop the first time.
+                if attempt < 20 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.raiseSettings(attempt: attempt + 1) }
+                }
+                return
+            }
+            // A frame saved on a display that is gone (lid closed, iMac disconnected) can be off every screen.
+            if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) { window.center() }
+            if Self.menuBarOnly { window.level = .floating }
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
         }
         func start() {
             userStopped = false
@@ -175,13 +203,33 @@ struct DualScreenApp: App {
         @Environment(\.openWindow) var openWindow
         /// 5K transmit depth; a change applies live to the running session (`SessionModel.applyRetinaDepth`).
         @AppStorage("retina.bitDepth") var bitDepth = 10
+        /// 5K chroma / quality mode; applies live (`SessionModel.applyRetinaQuality`).
+        @AppStorage(RetinaQualityMode.defaultsKey) var qualityMode = RetinaQualityMode.smart422.rawValue
+        /// Statistics overlay on the display (`SessionModel.applyHUD`).
+        @AppStorage("retina.hud") var hud = 0
+        @Environment(\.openSettings) private var openSettings
         var body: some View {
             Text(model.phase.title)
+            Picker("retina.mode", selection: $qualityMode) {
+                Text("retina.mode.smart422").tag(RetinaQualityMode.smart422.rawValue)
+                Text("retina.mode.smart420").tag(RetinaQualityMode.smart420.rawValue)
+                Text("retina.mode.smart420LowBandwidth").tag(RetinaQualityMode.smart420LowBandwidth.rawValue)
+                Text("retina.mode.lossless444").tag(RetinaQualityMode.lossless444.rawValue)
+                Text("retina.mode.chroma422").tag(RetinaQualityMode.chroma422.rawValue)
+                Text("retina.mode.chroma420").tag(RetinaQualityMode.chroma420.rawValue)
+            }
+            .onChange(of: qualityMode) { _, _ in model.applyRetinaQuality() }
             Picker("retina.depth", selection: $bitDepth) {
                 Text("retina.depth.10").tag(10)
                 Text("retina.depth.8").tag(8)
             }
             .onChange(of: bitDepth) { _, _ in model.applyRetinaDepth() }
+            Picker("retina.hud", selection: $hud) {
+                Text("retina.hud.off").tag(0)
+                Text("retina.hud.compact").tag(1)
+                Text("retina.hud.detail").tag(2)
+            }
+            .onChange(of: hud) { _, _ in model.applyHUD() }
             Button("open.app") {
                 if let host = HostDelegate.shared, HostDelegate.menuBarOnly {
                     host.showWorkspace()
@@ -197,7 +245,9 @@ struct DualScreenApp: App {
             } else if HostDelegate.menuBarOnly {
                 Button("start.host") { HostDelegate.shared?.start() }
             }
-            SettingsLink { Text("settings") }
+            Button("settings") {
+                if let host = HostDelegate.shared { host.showSettings { openSettings() } } else { openSettings() }
+            }
             Divider()
             Button("quit") { NSApp.terminate(nil) }
         }

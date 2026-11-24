@@ -345,6 +345,15 @@ final class CursorCoalescer: @unchecked Sendable {
                         }
                         if RetinaVideoViewer.announcesPhoto { self.peer?.send(.controlMessage(action: RetinaTicket.photo)) }
                         if RetinaVideoViewer.announcesPhotoRank { self.peer?.send(.controlMessage(action: RetinaTicket.photoRank)) }
+                        if RetinaVideoViewer.announcesChroma {
+                            self.peer?.send(.controlMessage(action: RetinaTicket.chroma))
+                            self.peer?.send(.controlMessage(action: RetinaTicket.chroma420Prediction))
+                            if RetinaVideoViewer.announcesChromaTiles {
+                                self.peer?.send(.controlMessage(action: RetinaTicket.chromaTiles))
+                            }
+                        }
+                        // The host's half of each frame's delay, for the statistics overlay (I, or `hud` 0-2).
+                        self.peer?.send(.controlMessage(action: RetinaHostReport.capability))
                         self.peer?.send(.controlMessage(action: RetinaTicket.request))
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                             guard let self, self.token == session, !self.retinaSupported, self.viewer == nil else { return }
@@ -369,6 +378,14 @@ final class CursorCoalescer: @unchecked Sendable {
                         self.remoteShape = (x, y, png)
                         (self.panel?.surface ?? self.surface).shape(png, hotX: x, hotY: y)
                     }
+                    if case .controlMessage(let action) = frame.message, self.requested {
+                        if let report = RetinaHostReport(action: action) {
+                            self.panel?.host(report)
+                        } else if let mode = RetinaHostReport.hudMode(action: action) {
+                            RetinaPanel.hudMode = mode
+                            self.panel?.showHUD()
+                        }
+                    }
                     if case .controlMessage(let action) = frame.message, self.requested,
                        let ticket = RetinaTicket(action: action), let host = self.peer?.directHost {
                         // A second ticket is the host switching depth live: drop the old channel (stopped first, so
@@ -376,6 +393,7 @@ final class CursorCoalescer: @unchecked Sendable {
                         if let old = self.viewer {
                             old.stop()
                             self.viewer = nil
+                            self.panel?.channelChanged()
                         }
                         // Frames and failures still queued from a replaced channel are ignored.
                         self.viewerSerial &+= 1

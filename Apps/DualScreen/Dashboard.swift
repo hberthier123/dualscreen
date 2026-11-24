@@ -1,3 +1,4 @@
+import Media
 import Network
 import SwiftUI
 import Transport
@@ -228,6 +229,7 @@ struct Dashboard: View {
                     Preferences(model: model)
                 }.padding(24).frame(idealWidth: 410)
             }
+            .onAppear { model.syncFrames() }
     }
 }
 
@@ -284,6 +286,8 @@ struct Preferences: View {
     #if os(macOS)
     @AppStorage("retina.maximum") var maximumQuality = RetinaPanel.preferred
     @AppStorage("retina.bitDepth") var bitDepth = 10
+    @AppStorage(RetinaQualityMode.defaultsKey) var qualityMode = RetinaQualityMode.smart422.rawValue
+    @AppStorage("retina.hud") var hud = 0
     #endif
     @AppStorage("uhd") var uhd = false
     @AppStorage("mirror") var mirror = false
@@ -313,6 +317,15 @@ struct Preferences: View {
                 }
                 Section("next.session") {
                     Toggle("retina.quality", isOn: $maximumQuality).help(Text("retina.keys"))
+                    Picker("retina.mode", selection: $qualityMode) {
+                        Text("retina.mode.smart422").tag(RetinaQualityMode.smart422.rawValue)
+                        Text("retina.mode.smart420").tag(RetinaQualityMode.smart420.rawValue)
+                        Text("retina.mode.smart420LowBandwidth").tag(RetinaQualityMode.smart420LowBandwidth.rawValue)
+                        Text("retina.mode.lossless444").tag(RetinaQualityMode.lossless444.rawValue)
+                        Text("retina.mode.chroma422").tag(RetinaQualityMode.chroma422.rawValue)
+                        Text("retina.mode.chroma420").tag(RetinaQualityMode.chroma420.rawValue)
+                    }
+                    .onChange(of: qualityMode) { _, _ in model.applyRetinaQuality() }
                     Picker("retina.depth", selection: $bitDepth) {
                         Text("retina.depth.10").tag(10)
                         Text("retina.depth.8").tag(8)
@@ -330,12 +343,20 @@ struct Preferences: View {
                 Toggle("share.camera", isOn: $shareCamera)
                 #if os(macOS)
                     Button("activate.camera") {
-                        model.cameraInstaller.report = { model.error = $0 }
+                        model.cameraInstaller.report = { if model.error != $0 { model.error = $0 } }
                         model.cameraInstaller.activate()
                     }
                 #endif
             }
             Section("statistics") {
+                #if os(macOS)
+                    Picker("retina.hud", selection: $hud) {
+                        Text("retina.hud.off").tag(0)
+                        Text("retina.hud.compact").tag(1)
+                        Text("retina.hud.detail").tag(2)
+                    }
+                    .onChange(of: hud) { _, _ in model.applyHUD() }
+                #endif
                 Toggle("save.stats", isOn: $saveStats).onChange(of: saveStats) { _, enabled in
                     if !enabled { model.clearMeasurements() }
                 }

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-struct SessionMeasurements: Codable {
+struct SessionMeasurements: Codable, Equatable {
     var fps = 0.0, megabits = 0.0, p50 = 0.0, p95 = 0.0, worst = 0.0
     var samples = 0, drops = 0, totalFrames = 0, totalBytes = 0
     var elapsed = 0.0
@@ -109,13 +109,13 @@ struct StatisticsPanel: View {
                 result = nil
                 sampleTask = Task {
                     let token = model.peerGeneration
-                    let before = model.frames
+                    let before = model.frameCount
                     let start = ProcessInfo.processInfo.systemUptime
                     try? await Task.sleep(nanoseconds: 10_000_000_000)
                     if !Task.isCancelled && model.isConnected && token == model.peerGeneration {
                         var value = model.measurements
                         value.fps =
-                            Double(max(0, model.frames - before)) / (ProcessInfo.processInfo.systemUptime - start)
+                            Double(max(0, model.frameCount - before)) / (ProcessInfo.processInfo.systemUptime - start)
                         result = value
                         let number = value.fps.formatted(.number.precision(.fractionLength(1)))
                         AccessibilityNotification.Announcement(
@@ -131,6 +131,11 @@ struct StatisticsPanel: View {
             sampleTask?.cancel()
             result = nil
             running = false
-        }.onDisappear { sampleTask?.cancel() }
+        }.onAppear {
+            model.beginObservingMeasurements()
+        }.onDisappear {
+            sampleTask?.cancel()
+            model.endObservingMeasurements()
+        }
     }
 }

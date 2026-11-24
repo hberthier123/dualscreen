@@ -12,14 +12,16 @@ How a 5120 × 2880, 10-bit frame gets from a MacBook to a 2017 iMac without losi
 
 ## Host: from capture to records
 
-1. **Capture.** ScreenCaptureKit, 10-bit Display P3, queue depth 3, `minimumFrameInterval` of three quarters of a frame (exactly one frame period makes the system drop every frame that arrives slightly early).
-2. **Change scan.** Which strips differ from the previous frame. A Metal pass compares the capture with the previous frame and flags strips, or the CPU compares with `memcmp` inside the parallel encode loop. The GPU pass is serial time in front of the encode and the CPU compare is not, so the GPU scans only a frame that follows a change of at most 8 strips (`retina.gpuScanMaxStrips`); a timing policy chooses between the two for those frames. A spot check against `memcmp` guards the GPU result, and the GPU path switches itself off for the session if it ever disagrees.
-3. **One record per changed strip**, chosen per strip and always lossless:
-   - **Strip cache** (`REUSE`/`STASH`, when the viewer announced support): the strip is one the viewer already holds.
-   - **Motion record** (tag 4): tiles that did not change are copied from the previous frame, optionally shifted by a scroll vector found by a search that votes across strips; changed tiles carry a residual compressed with LZ4.
-   - **Photo record** (tag 8): for video and photographs (below). Chosen when a sample of the strip codes smaller than the alternatives by a margin of a quarter. If more than 12 of a strip's 40 tiles would need a residual and the photo record wins the sample, the motion residual is never computed. When 16 or more strips of the previous frame were photo records, a strip that was a photo skips the motion search, except every fourth, whose votes still feed the scroll hint.
-   - **Filtered strip**: a reversible difference filter (plain, horizontal or temporal) and LZ4, or the raw strip if nothing is smaller.
-4. **Parallel encode** across strips, `max(4, cores − 2)` workers (`retina.encodeWorkers`).
+1. **Capture.** ScreenCaptureKit, 10-bit or 8-bit Display P3, queue depth 3, `minimumFrameInterval` of three quarters of a frame (exactly one frame period makes the system drop every frame that arrives slightly early).
+2. **Hybrid adaptive CPU/GPU encoder (`retina.gpuEncodeMode`, default `adaptive`).**
+   - **CPU work-interval path (`os_workgroup`):** Light desktop updates, typing, unchanged polling, and post-idle wake frames (`> 120 ms` since the previous GPU run) run on the CPU with a 2-worker memory-bandwidth-capped Pass-1 scan (`~1.1–2.5 ms`), avoiding GPU idle wake spikes (`25–36 ms`).
+   - **Single-command-buffer Metal GPU path (`RetinaGPUEncoder`):** Video, windowed video, photo bursts, and sustained high-CPU-duty scrolling automatically promote to a 100% indirectly dispatched Metal encoder on Apple Silicon unified memory (using a vectorized `.rgba32Uint` `1280×2880` texture alias for tile-early-exit diffing and direct GPU DR20 wire packing), keeping host CPU under 20% even at 5K60 video. A spot check against `memcmp` guards the GPU result.
+3. **One record per changed strip**, chosen per strip:
+   - **Strip cache** (`REUSE`/`STASH`, tags 5/6): reuses strips the viewer already holds in VRAM.
+   - **Motion record** (tag 4): copies unchanged/scrolled tiles from the previous frame and LZ4-compresses only dirty tiles.
+   - **Chroma record** (tag 9, `RetinaChroma`): optional YCoCg 4:2:2 or 4:2:0 (full-strip or tile-masked per 128×64 tile) for continuous-tone video when a Smart or Chroma quality mode is active (`smart422`, `smart420`, `smart420LowBandwidth`, `chroma422`, `chroma420`). In Smart modes, a per-strip and per-tile classifier keeps all crisp text and UI strictly bit-exact 4:4:4; live switching to `lossless444` immediately refreshes all chroma strips.
+   - **Photo record** (tag 8, `RetinaPhoto`): lossless vertical-difference bit-plane codec for video/photos and lossless 4:4:4 mode.
+   - **Filtered / chunked strip** (tags 1–3, 7): reversible difference filter + LZ4 (or GPU-decoded chunks), or raw strip fallback.
 
 ## The photo codec
 
@@ -34,8 +36,8 @@ Control and pairing use KCP over UDP. Pixels use a separate TCP connection, TLS 
 ## Viewer: from socket to glass
 
 1. **Read.** Over TLS, `FrameReader` on an `NWConnection` delivers whole frames and points strips straight at the received bytes, copying only the strips that straddle two chunks. Over plain TCP, `SocketReader` is a thread doing blocking `recv` into a reused frame-sized buffer and parsing in place, so each strip is contiguous with no copy in user space.
-2. **Decode.** Worker queues run the CPU part (LZ4, motion records, unpacking photo records into staging memory). Photo strips are finished by Metal kernels: one pass for frames with 10 or more photo strips, two passes (rows, then columns) for fewer, split into one command buffer per 15 strips, at most 3. Queue priority is *default* over TLS and *user-initiated* over plain TCP: user-initiated starves the decrypting receive path, and *default* lets a loaded iMac decode late.
-3. **Present.** The decoded strips live in a texture that a presenter draws at the display's refresh. The pointer is drawn locally from a separate 1000 Hz stream.
+2. **Decode.** Worker queues run the CPU part (LZ4, motion residuals, unpacking Tag 8 photo and Tag 9 chroma planes into staging memory). All GPU stages per batch (VRAM carry/reuse/stash copies, vectorized `uint4` motion/temporal reconstruction, Tag 8 photo, Tag 9 4:2:2/4:2:0/tile-masked chroma) execute inside a single `MTLComputeCommandEncoder`.
+3. **Present.** At native 5K (`5120×2880`, non-`framebufferOnly`), `RetinaGPUPresenter` tracks each recycled `IOSurface` drawable's last presented frame number and HUD strip coverage (`present.dirtyBlit`, default on) and blits only the contiguous runs of changed strips from VRAM directly to the drawable texture — cutting discrete-GPU idle presentation from ~5–9 ms to ~0.2–0.8 ms. Scaled targets fall back to a full-screen triangle shader. The optional statistics overlay (`RetinaHUD`) blits into the drawable in the same command buffer, and the pointer is drawn locally from a separate 1000 Hz stream.
 
 ## Settings
 
@@ -44,18 +46,19 @@ Set with `defaults write <domain> <key> ...`. Host domain `net.dualscreen.retina
 | Key | Side | Default | Effect |
 |---|---|---|---|
 | `retina.plainTCP` | both | on | Plain TCP on a wired link; `NO` forces TLS. |
+| `retina.gpuEncodeMode` | host | `adaptive` | `adaptive` (CPU for light/cold-wake, Metal GPU for video/heavy), `always`, or `off`. |
+| `retina.qualityMode` | host | `lossless444` | `lossless444`, `smart422`, `smart420`, `smart420LowBandwidth`, `chroma422`, or `chroma420`. |
 | `retina.photoFilter` | both | on | The photo codec. |
 | `retina.photoRank` | both | on | Rank words (layout 3). |
-| `retina.gpuDiff` | host | on | Allow the GPU change scan. |
-| `retina.gpuScanMaxStrips` | host | 8 | Largest previous change the GPU scans after; 45 allows it always, 0 never. |
-| `retina.encodeWorkers` | host | cores − 2, at least 4 | Encode threads. |
-| `retina.singleSend` | host | off | One write per frame instead of per strip. |
+| `retina.hud` / `hud` | host / viewer | 0 | Statistics overlay (`0` off, `1` headline, `2` stages). |
+| `present.dirtyBlit` | viewer | on | Dirty-strip VRAM blit presentation at native 5K. |
+| `present.vsync` | viewer | off | Tear-free presentation (re-read every second; adds ~15–20 ms). |
+| `retina.bitDepth` | host | 10 | 10-bit or 8-bit session (live-switchable). |
+| `retina.encodeWorkers` | host | cores − 2, at least 4 | CPU pass-2 encode threads (`retina.scanWorkers` caps Pass-1 scan, default 2). |
 | `capture.queueDepth` | host | 3 | ScreenCaptureKit queue, 3–8. |
-| `retina.bitDepth` | host | 10 | 10-bit or 8-bit session. |
 | `retina.socketReader` | viewer | on | `SocketReader` for plain TCP. |
 | `retina.frameReader` | viewer | on | `FrameReader` for TLS. |
-| `retina.gpuPhoto` | viewer | on | Photo strips finished on the GPU. |
-| `retina.gpuPhotoStrips` | viewer | 10 | Photo-strip count where the one-pass kernel takes over. |
+| `retina.gpuPhoto` | viewer | on | Photo and chroma strips finished on the GPU. |
 | `retina.decodeQoS` | viewer | by channel | `utility`, `default`, `initiated` or `interactive`. |
 
 Other keys (`retina.gpuBatches`, `retina.gpuWorkers`, `retina.gpuMirror`, `retina.chunkReader`, `retina.pipelinedAck`, `retina.earlyAck`, `retina.readPriority`, …) exist as switches for measuring; grep `UserDefaults` in `Sources/Media`.

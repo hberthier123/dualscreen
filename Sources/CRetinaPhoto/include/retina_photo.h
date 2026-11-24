@@ -73,4 +73,34 @@ long retina_photo_planes(const void *in, size_t size, size_t count, int coded, v
 /// everything else (block header, alpha). Returns 0, or a negative error.
 int retina_photo_sample_fields(const void *row, const void *above, size_t count, int layout, long sizes[6]);
 
+/// Which tiles of a strip are the same in two pictures. Tile c is the `tile` bytes at offset c * `tile` of each of
+/// the strip's `rows` rows; rows of `a` are `pitch` bytes apart, row y of the other picture starts at
+/// `b_rows[y] + b_offset`. Bit c of the result is set when bit c of `candidates` is and every row of tile c is equal
+/// byte for byte. Only candidate tiles are read, and a tile is not read past its first row that differs.
+/// The rows are walked in address order, all candidates of a row before the next row: comparing tile by tile instead
+/// strides through both pictures in 512-byte pieces that no prefetcher follows, and a 5K frame then takes 6 ms
+/// where this takes 1 (M4 Pro, one core).
+uint64_t retina_tiles_equal(const void *a, size_t pitch, const void *const *b_rows, ptrdiff_t b_offset, size_t rows,
+                            size_t tile, uint64_t candidates);
+
+// Work interval (retina_interval.c). A frame's encode is a few milliseconds of work sixty times a second, and
+// macOS sizes a core's speed by how busy its threads have been: threads that sleep most of the time are run slowly,
+// whatever their QoS. Measured on an M4 Pro, comparing one 5K frame with the last (118 MB read) takes 1.2 ms back to
+// back and 7 ms when it is done once every 16.7 ms, at user-interactive QoS and on a time-constraint thread alike.
+// Declared as a work interval with a deadline (the mechanism audio render threads use), the same compare every
+// 16.7 ms takes 1.3 ms: a fifth of the processor time, and the frame leaves that much sooner.
+typedef struct { uint64_t opaque[8]; } retina_interval_token;
+/// An interval for one stream of bursts, or NULL where the system has none (before macOS 11).
+void *retina_interval_create(const char *name);
+void retina_interval_destroy(void *interval);
+/// The calling thread joins and declares a burst that should be finished `deadline_ns` from now. One burst at a
+/// time per interval. Returns 0 when it started (then `retina_interval_end` must follow on this thread).
+int retina_interval_begin(void *interval, uint64_t deadline_ns, retina_interval_token *token);
+void retina_interval_end(void *interval, retina_interval_token *token);
+/// Another thread working on the burst joins for as long as it does. Returns 0 when it joined (then
+/// `retina_interval_leave` must follow on this thread, before it goes back to its pool); nonzero also for the
+/// thread that began the burst, which is a member already.
+int retina_interval_join(void *interval, retina_interval_token *token);
+void retina_interval_leave(void *interval, retina_interval_token *token);
+
 #endif

@@ -23,6 +23,45 @@ import SwiftUI
     struct FrameTimingSample {
         let timing: RetinaTiming, drawn: Double, gpuDone: Double, presented: Double?
     }
+
+    /// A filesystem write on the iMac can take several refresh periods. Keep both logs off the presentation thread.
+    private enum DisplayLog {
+        private static let queue = DispatchQueue(label: "net.dualscreen.display.log", qos: .utility)
+        private static let logURL: URL = {
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DualScreen")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir.appendingPathComponent("LegacyDisplay.log")
+        }()
+        private static let probeHandle: FileHandle? = {
+            let url = logURL.deletingLastPathComponent().appendingPathComponent("probe.log")
+            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+            let handle = try? FileHandle(forWritingTo: url)
+            handle?.seekToEndOfFile()
+            return handle
+        }()
+
+        static func probe(_ sample: FrameTimingSample) {
+            queue.async {
+                let t = sample.timing
+                let line = String(format: "%d %.6f %.6f %.6f %.6f %.6f %.6f %d\n", t.code, t.header,
+                                  t.read, t.decoded, sample.drawn, sample.gpuDone, sample.presented ?? 0, t.strips)
+                probeHandle?.write(Data(line.utf8))
+            }
+        }
+
+        static func write(_ line: String) {
+            queue.async {
+                let data = Data(line.utf8)
+                if let handle = try? FileHandle(forWritingTo: logURL) {
+                    handle.seekToEndOfFile()
+                    handle.write(data)
+                    try? handle.close()
+                } else {
+                    try? data.write(to: logURL)
+                }
+            }
+        }
+    }
 #endif
 
 final class FrameSurface: NSObject, MTKViewDelegate {
@@ -41,6 +80,101 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         private var gpuPresenter: RetinaGPUPresenter?
         /// Frame shown by the GPU decode path; replacing it lets its pin go once its last draw has completed.
         private var gpuFrame: RetinaGPUFrame?
+        /// Statistics overlay, copied into every drawn frame (`RetinaHUD`).
+        private(set) var hud: RetinaHUD?
+        private var timedSequence: UInt64 = 0, lastDraw = 0.0, overlayDrawn = 0, overlayRetry = false
+        /// Tear-free presentation (`present.vsync`, off unless set to YES): a frame goes on the panel at a refresh,
+        /// whole, which on this path costs about 20 ms (measured: header to glass 30 ms against 10 to 14). Off, a
+        /// frame flips the moment it is drawn, part-way down the panel: sooner, and torn wherever the picture
+        /// moves. Read again every second, so the default can be changed on a running display.
+        private(set) var syncPresent = false
+        /// Frames handed to the panel and not on it yet, and since when. With vsync each refresh shows one frame,
+        /// so a second one presented in the same refresh would queue behind the first and every later frame behind
+        /// it: a delay that only grows (the host's 60 frames a second and this panel's 60 Hz are two clocks). Here
+        /// a frame that arrives while one is waiting is held instead, and drawn when that one is on the panel; a
+        /// newer frame replaces a held one, which is then never shown.
+        private var inFlight = 0, inFlightSince = 0.0, heldFrame = false
+        /// Changes whenever the count is started over, so that a frame presented before that does not count down
+        /// one presented after it (which would let two frames into one refresh from then on).
+        private var flightEpoch: UInt64 = 0
+        /// Frames replaced while held (never shown), since the last `takeSkipped()`.
+        private var skipped = 0
+        func takeSkipped() -> Int {
+            defer { skipped = 0 }
+            return skipped
+        }
+        func applyPresentMode() {
+            let wanted = UserDefaults.standard.object(forKey: "present.vsync") as? Bool ?? false
+            guard wanted != syncPresent || (view?.layer as? CAMetalLayer)?.displaySyncEnabled != wanted else { return }
+            syncPresent = wanted
+            (view?.layer as? CAMetalLayer)?.displaySyncEnabled = wanted
+            resetFlight()
+            if heldFrame { drawHeld() }
+        }
+        private func resetFlight() {
+            inFlight = 0
+            flightEpoch &+= 1
+        }
+        /// Whether the frame just shown has to wait for the one before it to reach the panel. A presented frame
+        /// that never reports back (panel asleep, window covered) stops counting after a few refreshes.
+        private func mustHold() -> Bool {
+            guard syncPresent, inFlight > 0 else { return false }
+            if CACurrentMediaTime() - inFlightSince > (inFlight > 1 ? 0.25 : 0.05) {
+                resetFlight()
+                return false
+            }
+            return true
+        }
+        private func presentedOne(_ epoch: UInt64) {
+            guard epoch == flightEpoch else { return }
+            inFlight = max(0, inFlight - 1)
+            if inFlight > 0 { inFlightSince = CACurrentMediaTime() }
+            if heldFrame, inFlight == 0 { drawHeld() }
+        }
+        /// Show the current picture: now, or once the frame before it is on the panel (vsync only).
+        private func presentNow() {
+            if mustHold() {
+                if heldFrame { skipped += 1 }
+                heldFrame = true
+                // Should the frame in flight never report (its drawable was dropped), this one still shows.
+                retryHeld(after: 0.05, startingOver: true)
+                return
+            }
+            drawHeld()
+        }
+        /// Draw now. `draw(in:)` clears `heldFrame` once it has a drawable; without one (the pool is busy, the
+        /// panel is waking) the picture would stay undrawn until the next frame, which on a still screen never
+        /// comes, so it is tried once more.
+        private func drawHeld() {
+            heldFrame = true
+            view?.draw()
+            if heldFrame { retryHeld(after: 0.02, startingOver: false) }
+        }
+        private func retryHeld(after delay: Double, startingOver: Bool) {
+            let waiting = sequence
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.heldFrame, self.sequence == waiting else { return }
+                if startingOver { self.resetFlight() }
+                self.view?.draw()
+                self.heldFrame = false  // one retry per picture: no polling while the window cannot draw
+            }
+        }
+        /// Draw the current picture again so that a changed overlay shows while no new frame arrives. Frames that
+        /// are flowing carry the overlay themselves, so within half a second of the last draw this waits to see
+        /// whether one does.
+        func refreshOverlay() {
+            guard let view, let hud, hud.generation != overlayDrawn else { return }
+            let idle = CACurrentMediaTime() - lastDraw
+            if idle > 0.5 {
+                view.draw()
+            } else if !overlayRetry {
+                overlayRetry = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55 - idle) { [weak self] in
+                    self?.overlayRetry = false
+                    self?.refreshOverlay()
+                }
+            }
+        }
         /// Metal device and queue for a GPU decoder: frames decoded on this queue are ordered before their draws.
         var metal: (device: MTLDevice, queue: MTLCommandQueue)? {
             guard let device = view?.device, let queue else { return nil }
@@ -150,6 +284,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         #if os(macOS)
             blitter = RetinaBlitter(device: device)
             gpuPresenter = RetinaGPUPresenter(device: device)
+            hud = RetinaHUD(device: device)
             view.wantsLayer = true
             if let arrow = NSCursor.arrow.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 let size = NSCursor.arrow.image.size
@@ -160,12 +295,12 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         #endif
         (view.layer as? CAMetalLayer)?.colorspace = outputColorSpace
         #if os(macOS)
-            // Present-path switches for latency A/B on the receiver (read once per panel):
-            // `present.vsync` NO hands each frame to the compositor at once instead of at the next vsync;
-            // `present.drawables` 2 keeps one frame less queued than the default 3.
+            // Present-path switches on the receiver: `present.vsync` (see `syncPresent`);
+            // `present.drawables` 2 keeps one frame less queued than the default 3 (read once per panel).
             if let layer = view.layer as? CAMetalLayer {
                 let d = UserDefaults.standard
-                if let vsync = d.object(forKey: "present.vsync") as? Bool { layer.displaySyncEnabled = vsync }
+                syncPresent = d.object(forKey: "present.vsync") as? Bool ?? false
+                layer.displaySyncEnabled = syncPresent
                 let count = d.integer(forKey: "present.drawables")
                 if count == 2 || count == 3 { layer.maximumDrawableCount = count }
                 layer.isOpaque = true
@@ -183,6 +318,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         pixel = buffer
         #if os(macOS)
             gpuFrame = nil
+            gpuPresenter?.reset()
             let deep = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_ARGB2101010LEPacked
             // The native 5K path is Display P3 at either depth (10-bit packed or an 8-bit BGRA session); the
             // compressed paths top out at 3840 x 2160 and are sRGB.
@@ -198,8 +334,8 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             blitter?.note(buffer)
             placePointer()
             // The native 5K path draws now instead of waiting for the next display pass.
-            if native, let view {
-                view.draw()
+            if native, view != nil {
+                presentNow()
                 return
             }
         #endif
@@ -220,11 +356,12 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                     (view.layer as? CAMetalLayer)?.colorspace = outputColorSpace
                 }
                 placePointer()
-                view.draw()
+                presentNow()
                 return
             }
             redraw()
         }
+        func resetPresenter() { gpuPresenter?.reset() }
     #endif
     func clear() {
         sequence &+= 1
@@ -232,7 +369,9 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         pixel = nil
         #if os(macOS)
             gpuFrame = nil
+            heldFrame = false
             blitter?.reset()
+            gpuPresenter?.reset()
             point(nil)
         #endif
         redraw()
@@ -246,6 +385,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
     }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         #if os(macOS)
+            gpuPresenter?.reset()
             placePointer()
         #endif
         redraw()
@@ -253,7 +393,8 @@ final class FrameSurface: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable, let command = queue?.makeCommandBuffer(), let context else { return }
         #if os(macOS)
-            let copied = gpuFrame.map { gpuPresenter?.encode($0, to: drawable.texture, in: command) == true }
+            let hudMask = hud?.stripMask(for: drawable.texture) ?? 0
+            let copied = gpuFrame.map { gpuPresenter?.encode($0, to: drawable.texture, in: command, hudStripMask: hudMask) == true }
                 ?? pixel.map { blitter?.copy($0, to: drawable.texture, in: command) == true } ?? false
         #else
             let copied = false
@@ -278,7 +419,19 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         let submitted = sequence
         #if os(macOS)
             let shown = gpuFrame
-            if let onTiming, let timing = shown?.timing ?? pixel.flatMap(RetinaTiming.from) {
+            lastDraw = CACurrentMediaTime()
+            heldFrame = false
+            if syncPresent {
+                if inFlight == 0 { inFlightSince = lastDraw }
+                inFlight += 1
+                let epoch = flightEpoch
+                drawable.addPresentedHandler { [weak self] _ in DispatchQueue.main.async { self?.presentedOne(epoch) } }
+            }
+            if let hud { overlayDrawn = hud.encode(to: drawable.texture, in: command) }
+            // One timing sample per frame: drawing the same picture again (overlay refresh, resize) is not a frame.
+            let firstDraw = submitted != timedSequence
+            timedSequence = submitted
+            if firstDraw, let onTiming, let timing = shown?.timing ?? pixel.flatMap(RetinaTiming.from) {
                 let drawn = CACurrentMediaTime()
                 let state = TimingState()
                 // Emit once both the GPU completion and the presentation callbacks have run, in either order.
@@ -529,7 +682,6 @@ final class FrameSurface: NSObject, MTKViewDelegate {
     @MainActor final class RetinaPanel {
         let surface = FrameSurface()
         private let window: PanelWindow
-        private let info = NSTextField(labelWithString: "")
         private let controlHint = NSTextField(labelWithString: "")
         private var keyboardMonitor: Any?
         private var activeObservers = [(NotificationCenter, NSObjectProtocol)]()
@@ -562,17 +714,13 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         private func updateInfo() {
             let now = ProcessInfo.processInfo.systemUptime, elapsed = max(0.001, now - last)
             let view = window.contentView as? MTKView
-            let size = view?.drawableSize ?? .zero
             let surfaceFormat = view?.colorPixelFormat == .bgr10a2Unorm ? "RGB10" : "RGB8"
             let color = (view?.layer as? CAMetalLayer)?.colorspace?.name == CGColorSpace.displayP3 ? "Display P3" : "sRGB"
-            let panel = window.screen.map { screen in
-                let gamut = screen.canRepresent(.p3) ? "P3" : "standard gamut"
-                return "Screen " + gamut + " · " + String(screen.depth.bitsPerSample) + " bpc reported"
-            } ?? ""
             let presented = count == 0 && received > 0 ? "unconfirmed" : String(format: "%.1f fps", Double(count) / elapsed)
-            info.stringValue = String(format: "5120 × 2880  →  %d × %d    %@ · %@    %@    %@    %.1f fps received · %@ presented    %.1f Mbit/s",
-                                      Int(size.width), Int(size.height), surfaceFormat, color, panel, route,
-                                      Double(received) / elapsed, presented, Double(payload) * 8e-6 / elapsed)
+            surface.applyPresentMode()
+            let skipped = surface.takeSkipped()
+            let delays = updateOverlay(elapsed: elapsed, format: surfaceFormat + " · " + color + (surface.syncPresent ? " · vsync" : " · vsync off"))
+                + (surface.syncPresent ? " | vsync, \(skipped) frames replaced before their refresh" : " | vsync off")
             if received > 0 || !samples.isEmpty || cursorUpdates > 0 {
                 func pct(_ v: [Double], _ p: Double) -> Double {
                     guard !v.isEmpty else { return .nan }
@@ -591,42 +739,71 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 // host turnaround and first bytes; ~0 when the host has the next frame ready and the ack left at once).
                 let ordered = samples.sorted { $0.timing.header < $1.timing.header }
                 let gap = zip(ordered, ordered.dropFirst()).map { $1.timing.header - $0.timing.read }.filter { $0 >= 0 && $0 < 1 }
-                let line = String(format: "%@ [\(route) · \(surfaceFormat)] cursor \(cursorUpdates) Hz | recv %.1f fps, presented %@, %.1f Mbit/s, %d timed | wire ms %@ | decode ms %@ | queue ms %@ | gpu ms %@ | header→gpuDone ms %@ | header→glass ms %@ (n=%d) | strips p50 %.0f max %.0f | gap ms %@\n",
+                let line = String(format: "%@ [\(route) · \(surfaceFormat)] cursor \(cursorUpdates) Hz | recv %.1f fps, presented %@, %.1f Mbit/s, %d timed | wire ms %@ | decode ms %@ | queue ms %@ | gpu ms %@ | header→gpuDone ms %@ | header→glass ms %@ (n=%d) | strips p50 %.0f max %.0f | gap ms %@%@\n",
                                   ISO8601DateFormatter().string(from: Date()), Double(received) / elapsed, presented,
                                   Double(payload) * 8e-6 / elapsed, samples.count, pair(wire), pair(decode), pair(toDraw),
-                                  pair(gpu), pair(gpuEnd), pair(glass), glass.count, pct(strips, 0.5), pct(strips, 1.0), pair(gap))
+                                  pair(gpu), pair(gpuEnd), pair(glass), glass.count, pct(strips, 0.5), pct(strips, 1.0), pair(gap), delays)
                 Self.log(line)
             }
             samples.removeAll(keepingCapacity: true)
             cursorUpdates = 0
             last = now; count = 0; received = 0; payload = 0
         }
+        /// Statistics overlay: 0 off, 1 frame rate and delay, 2 with the stages. Lives in the `hud` default, read
+        /// every second (`defaults write <app> hud -int 2` works on a running display); the I key steps through
+        /// the three and the host can set it (`RetinaHostReport.hudAction`). `hud.corner` 0-3 moves the box.
+        static var hudMode: Int {
+            get { min(2, max(0, UserDefaults.standard.integer(forKey: "hud"))) }
+            set { UserDefaults.standard.set(min(2, max(0, newValue)), forKey: "hud") }
+        }
+        private var meter = RetinaDelayMeter()
+        private var hostReport: (report: RetinaHostReport, at: Double)?
+        private var hudLines = [RetinaHUD.Line]()
+        /// The host's statistics for the second that just ended (`retina.stats.v1`).
+        func host(_ report: RetinaHostReport) {
+            let now = CACurrentMediaTime()
+            meter.add(report, now: now)
+            hostReport = (report, now)
+        }
+        /// A new channel (live depth switch) numbers its frames from the start again.
+        func channelChanged() {
+            meter.reset()
+            surface.resetPresenter()
+        }
+        func showHUD() {
+            guard let view = window.contentView as? MTKView, let hud = surface.hud else { return }
+            let mode = Self.hudMode
+            hud.corner = RetinaHUD.Corner(rawValue: UserDefaults.standard.integer(forKey: "hud.corner")) ?? .topLeft
+            hud.show(mode == 0 ? [] : (mode == 1 ? Array(hudLines.prefix(1)) : hudLines), format: view.colorPixelFormat,
+                     scale: window.backingScaleFactor)
+        }
+        /// The overlay's text for the second that just ended; returns what the log line says about whole delays.
+        private func updateOverlay(elapsed: Double, format: String) -> String {
+            var content = RetinaHUDContent()
+            content.elapsed = elapsed
+            content.received = received
+            content.shown = count
+            content.payload = payload
+            content.route = route
+            content.format = format
+            content.delays = meter.take()
+            content.hostReports = hostReport != nil
+            content.report = hostReport.flatMap { CACurrentMediaTime() - $0.at < 2.5 ? $0.report : nil }
+            content.receiveMs = samples.map { ($0.timing.read - $0.timing.header) * 1000 }
+            content.decodeMs = samples.map { ($0.timing.decoded - $0.timing.read) * 1000 }
+            for sample in samples {
+                guard let shown = sample.presented else { continue }
+                content.displayMs.append((shown - sample.timing.header) * 1000)
+                content.showMs.append((shown - sample.timing.decoded) * 1000)
+            }
+            hudLines = content.lines { key, values in String(format: NSLocalizedString(key, comment: ""), arguments: values) }
+            showHUD()
+            return content.logSuffix
+        }
         private var samples = [FrameTimingSample]()
         /// Pointer positions received from the host in the current 1 s window (logged as `cursor N Hz`).
         var cursorUpdates = 0
-        private static let logURL: URL = {
-            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DualScreen")
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir.appendingPathComponent("LegacyDisplay.log")
-        }()
-        private static var probeHandle: FileHandle? = {
-            let url = logURL.deletingLastPathComponent().appendingPathComponent("probe.log")
-            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-            let h = try? FileHandle(forWritingTo: url)
-            h?.seekToEndOfFile()
-            return h
-        }()
-        static func probe(_ line: String) { if let d = line.data(using: .utf8) { probeHandle?.write(d) } }
-        static func log(_ line: String) {
-            guard let data = line.data(using: .utf8) else { return }
-            if let handle = try? FileHandle(forWritingTo: logURL) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try? handle.close()
-            } else {
-                try? data.write(to: logURL)
-            }
-        }
+        static func log(_ line: String) { DisplayLog.write(line) }
         static var target: NSScreen? { NSApp.keyWindow?.screen ?? NSScreen.main }
         static func supportsRGB10(on screen: NSScreen?) -> Bool {
             let id = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
@@ -742,22 +919,15 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             surface.onPresented = { [weak self] in self?.count += 1; self?.onPresented?() }
             surface.onTiming = { [weak self] sample in
                 self?.samples.append(sample)
+                if let shown = sample.presented {
+                    self?.meter.shown(number: sample.timing.number, displayMs: (shown - sample.timing.header) * 1000,
+                                      now: CACurrentMediaTime())
+                }
                 if sample.timing.code >= 0 {
-                    Self.probe(String(format: "%d %.6f %.6f %.6f %.6f %.6f %.6f %d\n", sample.timing.code, sample.timing.header,
-                                      sample.timing.read, sample.timing.decoded, sample.drawn, sample.gpuDone,
-                                      sample.presented ?? 0, sample.timing.strips))
+                    DisplayLog.probe(sample)
                 }
             }
             Self.log("--- session start \(ISO8601DateFormatter().string(from: Date())) screen \(screen.map { "\($0.convertRectToBacking($0.frame).size)" } ?? "?")\n")
-            info.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
-            info.textColor = .white
-            info.backgroundColor = .black
-            info.drawsBackground = true
-            info.translatesAutoresizingMaskIntoConstraints = false
-            info.isHidden = true
-            view.addSubview(info)
-            NSLayoutConstraint.activate([info.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-                info.topAnchor.constraint(equalTo: view.topAnchor, constant: 12)])
             controlHint.textColor = .white
             controlHint.backgroundColor = .black
             controlHint.drawsBackground = true
@@ -767,10 +937,10 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             NSLayoutConstraint.activate([controlHint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
                 controlHint.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
             window.info = { [weak self] in
-                guard let self else { return }
-                self.info.isHidden.toggle()
-                if !self.info.isHidden { self.updateInfo() }
+                Self.hudMode = (Self.hudMode + 1) % 3
+                self?.showHUD()
             }
+            surface.hud?.onChange = { [weak self] in self?.surface.refreshOverlay() }
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateInfo() }
             }

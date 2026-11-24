@@ -26,15 +26,26 @@ final class SessionModel: ObservableObject {
     @Published var port: UInt16 = 0
     @Published var name = ""
     @Published var measurements = SessionMeasurements()
+    /// Most recent 1 s snapshot, kept out of `@Published` until a statistics view is visible.
+    private var latestMeasurements = SessionMeasurements()
+    private var measurementObservers = 0
     private var meter = MeasurementWindow()
     private var measuredPeer = Data()
     private var clock: Timer?
     private var peerAcceptsBlockRuns = false
     private var shouldReconnect = false
     @Published var frames = 0
-    @Published var bytes = 0
+    /// Exact presented frame counter; `frames` mirrors it at most once per second while a window is visible.
+    private(set) var frameCount = 0
+    /// Total payload bytes seen on the control/video link (not shown directly in SwiftUI).
+    var bytes = 0
     @Published var format = ""
-    @Published var cursor: CGPoint?
+    #if os(macOS)
+        /// Latest normalized cursor position for imperative display surfaces (not read by macOS SwiftUI views).
+        var cursor: CGPoint?
+    #else
+        @Published var cursor: CGPoint?
+    #endif
     @Published var activePeer = Data()
     @Published var trusted = (try? TrustedDevices.load()) ?? []
     private var releaseSlot: (() -> Void)?
@@ -133,6 +144,21 @@ final class SessionModel: ObservableObject {
         static var wantsPhoto: Bool { UserDefaults.standard.object(forKey: "retina.photoFilter") as? Bool ?? true }
         /// The viewer announced `RetinaTicket.photoRank`; the host follows unless `retina.photoRank` is set to NO.
         private var peerWantsPhotoRank = false
+        /// The viewer announced `RetinaTicket.chroma`; the host can send Tag 9 YCoCg 4:2:2 / 4:2:0 strips.
+        private var peerAcceptsChroma = false
+        private var peerAccepts420Prediction = false
+        private var peerAcceptsChromaTiles = false
+        static var wantsQualityMode: RetinaQualityMode { RetinaQualityMode.current }
+        private func retinaFormatLabel(depth8: Bool, mode: RetinaQualityMode) -> String {
+            "5K · " + (depth8 ? "RGB8" : "RGB10") + " P3 · " + mode.shortLabel
+        }
+        /// The display announced `RetinaHostReport.capability`: it gets this Mac's timings once a second for its
+        /// statistics overlay, and follows `retina.hud` (0 off, 1 frame rate and delay, 2 with the stages).
+        private var peerAcceptsStats = false
+        func applyHUD() {
+            guard hosting, peerAcceptsStats else { return }
+            link?.send(.controlMessage(action: RetinaHostReport.hudAction(UserDefaults.standard.integer(forKey: "retina.hud"))))
+        }
         static var wantsPhotoRank: Bool { UserDefaults.standard.object(forKey: "retina.photoRank") as? Bool ?? true }
         private var depthSwitch: Task<Void, Never>?
         /// Capture → channel hand-off that survives a live depth switch (the capture closure outlives the channel).
@@ -158,6 +184,15 @@ final class SessionModel: ObservableObject {
             }
             let generation = peerGeneration
             link.send(.controlMessage(action: RetinaTicket.motionCopies))
+            if RetinaVideoViewer.announcesPhoto { link.send(.controlMessage(action: RetinaTicket.photo)) }
+            if RetinaVideoViewer.announcesChroma {
+                link.send(.controlMessage(action: RetinaTicket.chroma))
+                link.send(.controlMessage(action: RetinaTicket.chroma420Prediction))
+                if RetinaVideoViewer.announcesChromaTiles {
+                    link.send(.controlMessage(action: RetinaTicket.chromaTiles))
+                }
+            }
+            link.send(.controlMessage(action: RetinaHostReport.capability))
             link.send(.controlMessage(action: RetinaTicket.request))
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                 guard let self, self.peerGeneration == generation, !self.retinaSupported, self.retinaViewer == nil else { return }
@@ -197,9 +232,45 @@ final class SessionModel: ObservableObject {
     var isActive: Bool { phase != .idle && phase != .failed }
     var isConnected: Bool { phase == .connected }
 
+    #if os(macOS)
+        /// True while any app window or menu other than the status bar item is visible.
+        private var hasVisibleWindow: Bool {
+            NSApp?.windows.contains {
+                $0.isVisible && !$0.isMiniaturized && !$0.className.contains("StatusBar")
+            } ?? false
+        }
+    #else
+        private var hasVisibleWindow: Bool { true }
+    #endif
+
+    /// Copy held-back counters into `@Published` properties only while a UI window is showing.
+    func publishLiveMetrics() {
+        guard hasVisibleWindow else { return }
+        if frames != frameCount { frames = frameCount }
+        if measurementObservers > 0, measurements != latestMeasurements {
+            measurements = latestMeasurements
+        }
+    }
+
+    /// Bring the published frame counter up to date immediately when a workspace view appears.
+    func syncFrames() {
+        if frames != frameCount { frames = frameCount }
+    }
+
+    /// Start publishing 1 s measurement snapshots while a statistics view is on screen.
+    func beginObservingMeasurements() {
+        measurementObservers += 1
+        if measurements != latestMeasurements { measurements = latestMeasurements }
+    }
+
+    /// Stop publishing 1 s measurement snapshots once no statistics view is on screen.
+    func endObservingMeasurements() {
+        measurementObservers = max(0, measurementObservers - 1)
+    }
+
     func begin(host: Bool) {
         stop()
-        hosting = host
+        if hosting != host { hosting = host }
         do { identity = try MachineIdentity.loadPreferringFile() } catch {
             fail("identity.error")
             return
@@ -213,12 +284,14 @@ final class SessionModel: ObservableObject {
             }
         }
         if host {
-            phase = .listening
+            if phase != .listening { phase = .listening }
             do {
                 try discovery.advertise(
                     name: ProcessInfo.processInfo.hostName, identity: identity.publicKey,
                     ready: { [weak self] port in
-                        Task { @MainActor in if self?.generation == token { self?.port = port } }
+                        Task { @MainActor in
+                            if let self, self.generation == token, self.port != port { self.port = port }
+                        }
                     },
                     incoming: { [weak self] connection, release in
                         Task { @MainActor in
@@ -233,17 +306,19 @@ final class SessionModel: ObservableObject {
                     }, failure: failure)
             } catch { fail(error.localizedDescription) }
         } else {
-            phase = .searching
+            if phase != .searching { phase = .searching }
             discovery.browse(
                 results: { [weak self] computers in
-                    Task { @MainActor in if self?.generation == token { self?.nearby = computers } }
+                    Task { @MainActor in
+                        if let self, self.generation == token, self.nearby != computers { self.nearby = computers }
+                    }
                 }, failure: failure)
         }
     }
 
     func connect(_ endpoint: NWEndpoint, name: String) {
         guard !hosting, link == nil, isActive else { return }
-        self.name = name
+        if self.name != name { self.name = name }
         lastEndpoint = endpoint
         #if os(macOS)
             let parameters = nearby.first { $0.endpoint == endpoint }?.parameters(preferWired: RetinaPanel.preferred) ?? .udp
@@ -259,12 +334,13 @@ final class SessionModel: ObservableObject {
         do {
             try mapping.start(port: port) { [weak self] ip, port in
                 Task { @MainActor in
-                    guard self?.generation == token else { return }
-                    self?.mappedAddress = port > 0 ? "\(ip):\(port)" : ""
-                    if port == 0 { self?.error = "mapping.unavailable" }
+                    guard let self, self.generation == token else { return }
+                    let address = port > 0 ? "\(ip):\(port)" : ""
+                    if self.mappedAddress != address { self.mappedAddress = address }
+                    if port == 0, self.error != "mapping.unavailable" { self.error = "mapping.unavailable" }
                 }
             }
-        } catch { self.error = "mapping.unavailable" }
+        } catch { if self.error != "mapping.unavailable" { self.error = "mapping.unavailable" } }
     }
     func remote(_ value: String, host: Bool, create: Bool) {
         stop()
@@ -272,10 +348,12 @@ final class SessionModel: ObservableObject {
             guard let url = URL(string: value) else { throw LinkError.invalidGreeting }
             let relay = try create ? RelayAddress.create(base: url) : RelayAddress(url)
             identity = try MachineIdentity.loadPreferringFile()
-            remoteInvite = relay.url.absoluteString
+            let invite = relay.url.absoluteString
+            if remoteInvite != invite { remoteInvite = invite }
             remoteAddress = relay
-            hosting = host
-            name = relay.url.host ?? ""
+            if hosting != host { hosting = host }
+            let hostName = relay.url.host ?? ""
+            if name != hostName { name = hostName }
             attach(nil)
         } catch { fail("remote.invalid") }
     }
@@ -286,7 +364,7 @@ final class SessionModel: ObservableObject {
         }
         let token = UUID()
         peerGeneration = token
-        phase = .connecting
+        if phase != .connecting { phase = .connecting }
         let inbox = DisplayReceiver()
         receiver = inbox
         let isDisplay = !hosting
@@ -302,7 +380,7 @@ final class SessionModel: ObservableObject {
                             guard let self, self.peerGeneration == token else { return }
                             self.bytes += size
                             self.meter.add(bytes: size)
-                            self.format = codec
+                            if self.format != codec { self.format = codec }
                             #if os(macOS)
                                 (self.floating?.surface ?? self.surface).show(pixel)
                             #else
@@ -332,13 +410,17 @@ final class SessionModel: ObservableObject {
     private func handle(_ event: LinkEvent) {
         switch event {
         case .compare(let code, let publicKey):
-            self.code = code
-            activePeer = publicKey
-            if trusted.contains(publicKey.base64EncodedString()) { link?.confirm() } else { phase = .comparing }
+            if self.code != code { self.code = code }
+            if activePeer != publicKey { activePeer = publicKey }
+            if trusted.contains(publicKey.base64EncodedString()) {
+                link?.confirm()
+            } else if phase != .comparing {
+                phase = .comparing
+            }
         case .connected(let peer):
-            phase = .connected
-            code = ""
-            activePeer = peer
+            if phase != .connected { phase = .connected }
+            if !code.isEmpty { code = "" }
+            if activePeer != peer { activePeer = peer }
             #if os(macOS)
                 observeDisplayPower()
                 if hosting { link?.send(.controlMessage(action: "retina.support.v2")) }
@@ -347,7 +429,7 @@ final class SessionModel: ObservableObject {
             relayRetries = 0
             surface.onPresented = { [weak self] in
                 guard let self, self.isConnected else { return }
-                self.frames += 1
+                self.frameCount += 1
                 self.meter.frame()
             }
             if measuredPeer != peer {
@@ -363,10 +445,12 @@ final class SessionModel: ObservableObject {
                     self.link?.send(.healthBeat(echo: 0, sent: ticks))
                     if !self.hosting && self.receiver.wantsRepair() { self.requestKeyframe() }
                     self.meter.drop(self.receiver.takeDrops())
-                    self.measurements = self.meter.snapshot()
+                    self.latestMeasurements = self.meter.snapshot()
+                    self.publishLiveMetrics()
                 }
             }
-            trusted.insert(peer.base64EncodedString())
+            let peerKey = peer.base64EncodedString()
+            if !trusted.contains(peerKey) { trusted.insert(peerKey) }
             persistTrust()
             if remoteAddress == nil { sharing.offer(self) }
             if !hosting {
@@ -409,14 +493,29 @@ final class SessionModel: ObservableObject {
             case .controlMessage(RetinaTicket.plain) where hosting: peerAcceptsPlain = true
             case .controlMessage(RetinaTicket.photo) where hosting: peerAcceptsPhoto = true
             case .controlMessage(RetinaTicket.photoRank) where hosting: peerWantsPhotoRank = true
+            case .controlMessage(RetinaTicket.chroma) where hosting: peerAcceptsChroma = true
+            case .controlMessage(RetinaTicket.chroma420Prediction) where hosting: peerAccepts420Prediction = true
+            case .controlMessage(RetinaTicket.chromaTiles) where hosting: peerAcceptsChromaTiles = true
+            case .controlMessage(RetinaHostReport.capability) where hosting:
+                peerAcceptsStats = true
+                // A choice made on this Mac applies from the start of a session; otherwise the display keeps its own.
+                if UserDefaults.standard.object(forKey: "retina.hud") != nil { applyHUD() }
+            case .controlMessage(let action) where !hosting && wantsRetina && RetinaHostReport.hudMode(action: action) != nil:
+                RetinaPanel.hudMode = RetinaHostReport.hudMode(action: action) ?? 0
+                retinaPanel?.showHUD()
+            case .controlMessage(let action) where !hosting && wantsRetina && action.hasPrefix(RetinaHostReport.capability + " "):
+                if let report = RetinaHostReport(action: action) { retinaPanel?.host(report) }
             case .controlMessage(RetinaTicket.request) where hosting:
                 guard captureTask == nil, retinaHost == nil, remoteAddress == nil, let peer = link else { return }
                 let generation = peerGeneration
                 do {
                     if UserDefaults.standard.bool(forKey: "allowInput") && AXIsProcessTrusted() { peer.send(.controlMessage(action: "retina.mouse.allowed")) }
+                    let activeQuality = peerAcceptsChroma ? Self.wantsQualityMode : .lossless444
                     let host = try RetinaVideoHost(motionCopies: peerAcceptsMotion, stripCache: peerAcceptsStash, gpuLZ4: peerAcceptsGPULZ4,
                         depth8: peerAcceptsDepth8 && Self.wantsDepth8, plain: peerAcceptsPlain && Self.wantsPlain,
                         photo: peerAcceptsPhoto && Self.wantsPhoto, photoRank: peerWantsPhotoRank && Self.wantsPhotoRank,
+                        chroma: peerAcceptsChroma, predict420: peerAccepts420Prediction, chromaTiles: peerAcceptsChromaTiles,
+                        qualityMode: activeQuality,
                         offer: { peer.send(.controlMessage(action: $0.action)) },
                         failure: { [weak self] e in Task { @MainActor in if self?.peerGeneration == generation { self?.handle(.ended(e.localizedDescription)) } } })
                     retinaHost = host
@@ -438,8 +537,10 @@ final class SessionModel: ObservableObject {
             let endpoint = lastEndpoint
             let retry = !hosting && shouldReconnect
             resetPeer()
-            phase = hosting ? .listening : .searching
-            error = reason == "closed" ? "" : reason
+            let nextPhase: Phase = hosting ? .listening : .searching
+            if phase != nextPhase { phase = nextPhase }
+            let nextError = reason == "closed" ? "" : reason
+            if error != nextError { error = nextError }
             if remoteAddress != nil {
                 guard relayRetries < 6 else {
                     fail("relay.unavailable")
@@ -468,7 +569,7 @@ final class SessionModel: ObservableObject {
 
     func confirm() {
         link?.confirm()
-        phase = .connecting
+        if phase != .connecting { phase = .connecting }
     }
     func decline() {
         shouldReconnect = false
@@ -478,7 +579,8 @@ final class SessionModel: ObservableObject {
             return
         }
         resetPeer()
-        phase = hosting ? .listening : .searching
+        let nextPhase: Phase = hosting ? .listening : .searching
+        if phase != nextPhase { phase = nextPhase }
     }
     func clearMeasurements() {
         let prefs = UserDefaults.standard
@@ -490,10 +592,14 @@ final class SessionModel: ObservableObject {
         sharing.forgetDomains()
         stop()
         clearMeasurements()
-        trusted.removeAll()
+        if !trusted.isEmpty { trusted.removeAll() }
         persistTrust()
     }
-    private func persistTrust() { do { try TrustedDevices.save(trusted) } catch { self.error = "identity.error" } }
+    private func persistTrust() {
+        do { try TrustedDevices.save(trusted) } catch {
+            if self.error != "identity.error" { self.error = "identity.error" }
+        }
+    }
 
     func stop() {
         generation = UUID()
@@ -503,18 +609,18 @@ final class SessionModel: ObservableObject {
         recoveryTask = nil
         discovery.stop()
         mapping.stop()
-        mappedAddress = ""
+        if !mappedAddress.isEmpty { mappedAddress = "" }
         lastEndpoint = nil
         remoteAddress = nil
-        remoteInvite = ""
+        if !remoteInvite.isEmpty { remoteInvite = "" }
         resetPeer()
         meter = MeasurementWindow()
         measuredPeer = Data()
-        phase = .idle
-        nearby = []
-        port = 0
-        name = ""
-        error = ""
+        if phase != .idle { phase = .idle }
+        if !nearby.isEmpty { nearby = [] }
+        if port != 0 { port = 0 }
+        if !name.isEmpty { name = "" }
+        if !error.isEmpty { error = "" }
     }
     private func resetPeer() {
         meter.drop(receiver.takeDrops())
@@ -526,7 +632,8 @@ final class SessionModel: ObservableObject {
         }
         clock?.invalidate()
         clock = nil
-        measurements = SessionMeasurements()
+        latestMeasurements = SessionMeasurements()
+        if measurements != latestMeasurements { measurements = latestMeasurements }
         peerAcceptsBlockRuns = false
         peerGeneration = UUID()
         link?.stop()
@@ -554,6 +661,10 @@ final class SessionModel: ObservableObject {
             peerAcceptsPlain = false
             peerAcceptsPhoto = false
             peerWantsPhotoRank = false
+            peerAcceptsChroma = false
+            peerAccepts420Prediction = false
+            peerAcceptsChromaTiles = false
+            peerAcceptsStats = false
             depthSwitch?.cancel()
             depthSwitch = nil
             retinaRoute.host = nil
@@ -577,17 +688,18 @@ final class SessionModel: ObservableObject {
         receiver = DisplayReceiver()
         surface.onPresented = nil
         surface.clear()
-        cursor = nil
-        activePeer = Data()
-        code = ""
-        frames = 0
+        if cursor != nil { cursor = nil }
+        if !activePeer.isEmpty { activePeer = Data() }
+        if !code.isEmpty { code = "" }
+        frameCount = 0
+        if frames != 0 { frames = 0 }
         bytes = 0
-        format = ""
+        if !format.isEmpty { format = "" }
     }
     func fail(_ detail: String) {
         stop()
-        error = detail
-        phase = .failed
+        if error != detail { error = detail }
+        if phase != .failed { phase = .failed }
     }
     private func requestKeyframe() { link?.send(.controlMessage(action: "keyframe")) }
     #if os(macOS)
@@ -599,17 +711,38 @@ final class SessionModel: ObservableObject {
         func logPipeline() {
             guard let host = retinaHost else { return }
             let s = host.takeStats()
+            // Every second, also an idle one: the display tells "nothing changed on the Mac" from "no statistics".
+            if peerAcceptsStats, let action = RetinaHostReport(s).action {
+                link?.send(.controlMessage(action: action), disposable: true)
+            }
             guard s.offered > 0 || s.sent > 0 else { return }
             func pct(_ v: [Double], _ p: Double) -> Double {
                 guard !v.isEmpty else { return .nan }
                 let sorted = v.sorted()
                 return sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * p))]
             }
-            HostDelegate.log(String(format: "pipe %@ captured %d superseded %d encoded %d unchanged %d sent %d %.1f MB | encode ms p50 %.1f p95 %.1f max %.1f | send+ack ms p50 %.1f p95 %.1f max %.1f | scan gpu %d %@ | photo strips %d | %@ | waited ms: encoder p50 %.1f p95 %.1f, socket p50 %.1f p95 %.1f",
-                host.depth8 ? "RGB8" : "RGB10", s.offered, s.superseded, s.encoded, s.unchanged, s.sent, Double(s.bytes) / 1e6,
+            HostDelegate.log(String(format: "pipe %@ (%@) captured %d superseded %d encoded %d unchanged %d sent %d %.1f MB | encode ms p50 %.1f p95 %.1f max %.1f | send+ack ms p50 %.1f p95 %.1f max %.1f | scan gpu %d gpuEnc %d %@ | photo %d chroma %d | %@ | waited ms: encoder p50 %.1f p95 %.1f, socket p50 %.1f p95 %.1f",
+                host.depth8 ? "RGB8" : "RGB10", host.qualityMode.rawValue as NSString,
+                s.offered, s.superseded, s.encoded, s.unchanged, s.sent, Double(s.bytes) / 1e6,
                 pct(s.encodeMs, 0.5), pct(s.encodeMs, 0.95), pct(s.encodeMs, 1), pct(s.transmitMs, 0.5),
-                pct(s.transmitMs, 0.95), pct(s.transmitMs, 1), s.gpuScans, s.scan as NSString, s.photoStrips,
+                pct(s.transmitMs, 0.95), pct(s.transmitMs, 1), s.gpuScans, s.gpuEncodes, s.scan as NSString,
+                s.photoStrips, s.chromaStrips,
                 host.plain ? "plain TCP" : "TLS", pct(s.waitMs, 0.5), pct(s.waitMs, 0.95), pct(s.queuedMs, 0.5), pct(s.queuedMs, 0.95)))
+            // This Mac's half of each frame's delay, and how the capture arrived against its display time.
+            let lead = s.leadMs.filter { $0.isFinite }
+            if !s.hostMs.isEmpty {
+                HostDelegate.log(String(format: "timing host ms p50 %.1f p95 %.1f max %.1f | capture lead ms p50 %.1f p95 %.1f | frames %d",
+                    pct(s.hostMs, 0.5), pct(s.hostMs, 0.95), pct(s.hostMs, 1), pct(lead, 0.5), pct(lead, 0.95), s.hostMs.count))
+            }
+        }
+        /// Switch 5K quality / chroma mode live on the running encoder without reconnecting or tearing down the display.
+        func applyRetinaQuality() {
+            guard hosting, let host = retinaHost else { return }
+            let target = peerAcceptsChroma ? Self.wantsQualityMode : .lossless444
+            host.setQualityMode(target)
+            let nextFormat = retinaFormatLabel(depth8: host.depth8, mode: target)
+            if format != nextFormat { format = nextFormat }
+            capture?.repeatLatestFrame()
         }
         /// Apply `retina.bitDepth` to the running 5K session without dropping it: the capture switches format on the
         /// same virtual display first, then the old channel is retired, a new one is offered, the viewer moves to it
@@ -635,16 +768,20 @@ final class SessionModel: ObservableObject {
                         guard self.peerGeneration == generation, self.retinaHost === old else { break }
                         if Self.wantsDepth8 != target { continue }
                         old.retire()
+                        let activeQuality = self.peerAcceptsChroma ? Self.wantsQualityMode : .lossless444
                         let host = try RetinaVideoHost(motionCopies: self.peerAcceptsMotion, stripCache: self.peerAcceptsStash,
                             gpuLZ4: self.peerAcceptsGPULZ4, depth8: target,
                             plain: self.peerAcceptsPlain && Self.wantsPlain,
                             photo: self.peerAcceptsPhoto && Self.wantsPhoto,
-                            photoRank: self.peerWantsPhotoRank && Self.wantsPhotoRank, connected: { old.stop() },
+                            photoRank: self.peerWantsPhotoRank && Self.wantsPhotoRank,
+                            chroma: self.peerAcceptsChroma, predict420: self.peerAccepts420Prediction,
+                            chromaTiles: self.peerAcceptsChromaTiles, qualityMode: activeQuality, connected: { old.stop() },
                             offer: { peer.send(.controlMessage(action: $0.action)) },
                             failure: { [weak self] e in Task { @MainActor in if self?.peerGeneration == generation { self?.handle(.ended(e.localizedDescription)) } } })
                         self.retinaHost = host
                         self.retinaRoute.host = host
-                        self.format = target ? "5K · RGB8 P3 · LZ4" : "5K · RGB10 P3 · LZ4"
+                        let nextFormat = self.retinaFormatLabel(depth8: target, mode: activeQuality)
+                        if self.format != nextFormat { self.format = nextFormat }
                     } catch {
                         if self.peerGeneration == generation { self.fail(error.localizedDescription) }
                         break
@@ -671,24 +808,26 @@ final class SessionModel: ObservableObject {
                 do {
                     let sendPicture: (CVPixelBuffer, CMTime) -> Void
                     if let quality {
-                        format = quality.depth8 ? "5K · RGB8 P3 · LZ4" : "5K · RGB10 P3 · LZ4"
+                        let nextFormat = retinaFormatLabel(depth8: quality.depth8, mode: quality.qualityMode)
+                        if format != nextFormat { format = nextFormat }
                         let route = retinaRoute
-                        sendPicture = { pixel, _ in route.offer(pixel) }
+                        sendPicture = { pixel, time in route.offer(pixel, shown: time.seconds) }
                     } else {
                         let encoder: VideoEncoder
+                        let compressedFormat: String
                         if preferred == .hevc,
                             let hevc = try? VideoEncoder(width: width, height: height, codec: .hevc, fps: fps)
                         {
                             encoder = hevc
-                            format = "HEVC"
+                            compressedFormat = "HEVC"
                         } else {
                             encoder = try VideoEncoder(width: width, height: height, codec: .h264, fps: fps)
-                            format = "H.264"
+                            compressedFormat = "H.264"
                         }
-                        let compressedFormat = format
                         let tile = cable ? BlockVideo.probed() : nil
                         let tileQueue = DispatchQueue(label: "net.dualscreen.cable.encoder", qos: .userInteractive)
-                        if tile != nil { format = "BC7" }
+                        let nextFormat = tile != nil ? "BC7" : compressedFormat
+                        if format != nextFormat { format = nextFormat }
                         sendPicture = { pixel, time in
                             guard cableControl.shouldCapture(time.seconds) else { return }
                             if let tile, let peer, cableControl.enabled {
@@ -714,7 +853,10 @@ final class SessionModel: ObservableObject {
                                         } catch {
                                             cableControl.disableCodec()
                                             Task { @MainActor [weak self] in
-                                                if self?.peerGeneration == token { self?.format = compressedFormat }
+                                                if let self, self.peerGeneration == token, self.format != compressedFormat
+                                                {
+                                                    self.format = compressedFormat
+                                                }
                                             }
                                             gate.request()
                                             cableControl.release()
@@ -842,7 +984,7 @@ final class SessionModel: ObservableObject {
                 let expected = Data([0, 0, 5, 0, 0, 0, 2, 208])
                 guard config.starts(with: expected) else {
                     meter.drop(1)
-                    error = "camera.format.error"
+                    if error != "camera.format.error" { error = "camera.format.error" }
                     return
                 }
             }
@@ -855,7 +997,7 @@ final class SessionModel: ObservableObject {
                         guard let self, self.peerGeneration == token, CVPixelBufferGetWidth(pixel) == 1280,
                             CVPixelBufferGetHeight(pixel) == 720
                         else { return }
-                        self.cameraAvailable = true
+                        if !self.cameraAvailable { self.cameraAvailable = true }
                         self.cameraSurface.show(pixel)
                         #if os(macOS)
                             self.cameraOutput.publish(pixel)
@@ -864,7 +1006,8 @@ final class SessionModel: ObservableObject {
                 }, repair: { peer?.send(.controlMessage(action: "camera.keyframe")) })
         case .controlMessage("camera.keyframe") where !hosting: cameraSender?.requestKeyframe()
         case .cursorPosition(let x, let y, let visible) where !hosting:
-            cursor = visible ? CGPoint(x: x, y: y) : nil
+            let next = visible ? CGPoint(x: x, y: y) : nil
+            if cursor != next { cursor = next }
             #if os(macOS)
                 (retinaPanel?.surface ?? floating?.surface ?? surface).point(cursor)
             #endif
@@ -907,7 +1050,10 @@ final class SessionModel: ObservableObject {
         Task {
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             guard granted, peerGeneration == token, let link else { return }
-            do { cameraSender = try CameraSender(peer: link) } catch { self.error = error.localizedDescription }
+            do { cameraSender = try CameraSender(peer: link) } catch {
+                let message = error.localizedDescription
+                if self.error != message { self.error = message }
+            }
         }
     }
     func stopFeatures() {
@@ -915,7 +1061,7 @@ final class SessionModel: ObservableObject {
         cameraSender = nil
         cameraInbox = DisplayReceiver()
         cameraSurface.clear()
-        cameraAvailable = false
+        if cameraAvailable { cameraAvailable = false }
         #if os(macOS)
             cameraOutput = CameraOutput()
         #endif
@@ -933,7 +1079,10 @@ final class SessionModel: ObservableObject {
                 microphone = try MicrophoneSource { pcm in
                     peer.send(.microphoneAudio(sampleRate: 48000, channels: 2, pcm: pcm), disposable: true)
                 }
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                let message = error.localizedDescription
+                if self.error != message { self.error = message }
+            }
         }
     }
     private func play(_ pcm: Data, virtual: Bool) {
@@ -942,7 +1091,8 @@ final class SessionModel: ObservableObject {
             if speaker == nil { speaker = try AudioPlayback(virtualMicrophone: virtual) }
             speaker?.play(pcm)
         } catch {
-            self.error = virtual ? "driver.required" : error.localizedDescription
+            let message = virtual ? "driver.required" : error.localizedDescription
+            if self.error != message { self.error = message }
             audioFailed = true
         }
     }
@@ -1028,6 +1178,6 @@ extension Message {
             get { lock.lock(); defer { lock.unlock() }; return current }
             set { lock.lock(); current = newValue; lock.unlock() }
         }
-        func offer(_ pixel: CVPixelBuffer) { host?.offer(pixel) }
+        func offer(_ pixel: CVPixelBuffer, shown: Double = .nan) { host?.offer(pixel, shown: shown) }
     }
 #endif

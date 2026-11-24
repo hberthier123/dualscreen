@@ -12,14 +12,16 @@ Como um quadro de 5120 × 2880 em 10 bits vai de um MacBook para um iMac de 2017
 
 ## Host: da captura aos registros
 
-1. **Captura.** ScreenCaptureKit, Display P3 de 10 bits, fila de profundidade 3, `minimumFrameInterval` de três quartos do período de um quadro (com exatamente um período, o sistema descarta todo quadro que chega um pouco adiantado).
-2. **Varredura de mudanças.** Quais faixas diferem do quadro anterior. Um passe Metal compara a captura com o quadro anterior e marca as faixas, ou a CPU compara com `memcmp` dentro do laço paralelo de codificação. O passe da GPU é tempo em série antes da codificação e a comparação da CPU não é; por isso a GPU só varre um quadro que vem depois de uma mudança de no máximo 8 faixas (`retina.gpuScanMaxStrips`), e uma política baseada em tempos escolhe entre as duas para esses quadros. Uma verificação por amostragem contra `memcmp` protege o resultado da GPU, e o caminho da GPU se desliga sozinho na sessão se algum dia divergir.
-3. **Um registro por faixa alterada**, escolhido por faixa e sempre sem perdas:
-   - **Cache de faixas** (`REUSE`/`STASH`, quando o visualizador anunciou suporte): a faixa é uma que o visualizador já tem.
-   - **Registro de movimento** (tag 4): tiles que não mudaram são copiados do quadro anterior, opcionalmente deslocados por um vetor de rolagem achado por uma busca que vota entre faixas; os tiles alterados levam um resíduo comprimido com LZ4.
-   - **Registro de foto** (tag 8): para vídeo e fotografias (abaixo). Escolhido quando uma amostra da faixa codifica menor que as alternativas por uma margem de um quarto. Se mais de 12 dos 40 tiles de uma faixa precisassem de resíduo e o registro de foto vencesse a amostra, o resíduo de movimento nem chega a ser calculado. Quando 16 ou mais faixas do quadro anterior foram registros de foto, uma faixa que era foto pula a busca de movimento, exceto cada quarta, cujos votos ainda alimentam a dica de rolagem.
-   - **Faixa filtrada**: um filtro reversível de diferença (simples, horizontal ou temporal) e LZ4, ou a faixa crua se nada for menor.
-4. **Codificação paralela** entre faixas, com `max(4, núcleos − 2)` threads (`retina.encodeWorkers`).
+1. **Captura.** ScreenCaptureKit, Display P3 de 10 ou 8 bits, fila de profundidade 3, `minimumFrameInterval` de três quartos do período de um quadro (com exatamente um período, o sistema descarta todo quadro que chega um pouco adiantado).
+2. **Codificador híbrido adaptativo CPU/GPU (`retina.gpuEncodeMode`, padrão `adaptive`).**
+   - **Caminho CPU com work interval (`os_workgroup`):** atualizações leves de área de trabalho, digitação, quadros sem mudança e quadros logo após pausa ociosa (`> 120 ms` desde o último uso da GPU) rodam na CPU com varredura limitada a 2 threads (`~1,1–2,5 ms`), evitando picos de 25–36 ms ao acordar a GPU.
+   - **Caminho Metal em command buffer único (`RetinaGPUEncoder`):** vídeo, vídeo em janela, fotos e rolagem sustentada de alta CPU promovem automaticamente para o codificador Metal indireto na memória unificada do Apple Silicon (com diff vetorizado em textura `.rgba32Uint` `1280×2880` e empacotamento direto DR20 na GPU), mantendo a CPU do host abaixo de 20% até em vídeo 5K60. Uma verificação por amostragem contra `memcmp` protege o resultado da GPU.
+3. **Um registro por faixa alterada**, escolhido por faixa:
+   - **Cache de faixas** (`REUSE`/`STASH`, tags 5/6): reaproveita faixas que o visualizador já guarda em VRAM.
+   - **Registro de movimento** (tag 4): copia tiles inalterados/rolados do quadro anterior e comprime com LZ4 apenas os tiles alterados.
+   - **Registro de croma** (tag 9, `RetinaChroma`): YCoCg 4:2:2 ou 4:2:0 opcional (faixa inteira ou mascarado por tiles 128×64) para vídeo em tons contínuos nos modos Smart ou Chroma (`smart422`, `smart420`, `smart420LowBandwidth`, `chroma422`, `chroma420`). Nos modos Smart, o classificador por faixa e por tile mantém todo texto e UI nítidos em 4:4:4 bit a bit; trocar ao vivo para `lossless444` atualiza imediatamente todas as faixas.
+   - **Registro de foto** (tag 8, `RetinaPhoto`): codec sem perdas de planos de bits para vídeo/fotos e modo 4:4:4 sem perdas.
+   - **Faixa filtrada / em blocos** (tags 1–3, 7): filtro reversível + LZ4 (ou blocos decodificados na GPU), ou faixa crua.
 
 ## O codec de foto
 
@@ -34,8 +36,8 @@ Controle e pareamento usam KCP sobre UDP. Os pixels usam uma conexão TCP separa
 ## Visualizador: do socket ao vidro
 
 1. **Leitura.** Com TLS, o `FrameReader`, sobre um `NWConnection`, entrega quadros inteiros e aponta as faixas direto para os bytes recebidos, copiando apenas as faixas que atravessam dois blocos. Com TCP simples, o `SocketReader` é uma thread com `recv` bloqueante num buffer reaproveitado do tamanho de um quadro, que analisa o conteúdo no lugar, de modo que cada faixa fica contígua e sem cópia no espaço do usuário.
-2. **Decodificação.** Filas de trabalho executam a parte de CPU (LZ4, registros de movimento, desempacotamento dos registros de foto na memória de staging). As faixas de foto são terminadas por kernels Metal: um passe para quadros com 10 ou mais faixas de foto, dois passes (linhas e depois colunas) para menos, divididos em um command buffer a cada 15 faixas, no máximo 3. A prioridade da fila é *default* com TLS e *user-initiated* com TCP simples: user-initiated deixa sem CPU o caminho de recepção que decifra, e *default* deixa um iMac carregado decodificar atrasado.
-3. **Apresentação.** As faixas decodificadas ficam numa textura que um apresentador desenha na taxa de atualização da tela. O ponteiro é desenhado localmente a partir de um fluxo separado de 1000 Hz.
+2. **Decodificação.** Filas de trabalho executam a parte de CPU (LZ4, resíduos de movimento, desempacotamento dos planos Tag 8 foto e Tag 9 croma na memória de staging). Todos os estágios de GPU por lote (cópias VRAM carry/reuse/stash, reconstrução vetorizada `uint4`, foto Tag 8 e croma Tag 9 4:2:2/4:2:0/por tiles) rodam num único `MTLComputeCommandEncoder`.
+3. **Apresentação.** Em 5K nativo (`5120×2880`, sem `framebufferOnly`), o `RetinaGPUPresenter` acompanha o último número de quadro e a máscara de faixas do HUD de cada `IOSurface` reciclado (`present.dirtyBlit`, ligado por padrão) e faz blit apenas das faixas contíguas alteradas direto da VRAM para o drawable — reduzindo a apresentação com GPU ociosa de ~5–9 ms para ~0,2–0,8 ms. Alvos escalonados usam o shader de triângulo em tela cheia. O overlay opcional de estatísticas (`RetinaHUD`) faz blit no mesmo command buffer, e o ponteiro é desenhado localmente por um fluxo separado de 1000 Hz.
 
 ## Opções
 
@@ -44,18 +46,19 @@ Defina com `defaults write <domínio> <chave> ...`. Domínio do host: `net.duals
 | Chave | Lado | Padrão | Efeito |
 |---|---|---|---|
 | `retina.plainTCP` | ambos | ligado | TCP simples em enlace com fio; `NO` força TLS. |
+| `retina.gpuEncodeMode` | host | `adaptive` | `adaptive` (CPU para quadros leves/ao acordar, GPU Metal para vídeo/pesado), `always` ou `off`. |
+| `retina.qualityMode` | host | `lossless444` | `lossless444`, `smart422`, `smart420`, `smart420LowBandwidth`, `chroma422` ou `chroma420`. |
 | `retina.photoFilter` | ambos | ligado | O codec de foto. |
 | `retina.photoRank` | ambos | ligado | Palavras de posto (layout 3). |
-| `retina.gpuDiff` | host | ligado | Permite a varredura de mudanças na GPU. |
-| `retina.gpuScanMaxStrips` | host | 8 | Maior mudança anterior depois da qual a GPU varre; 45 permite sempre, 0 nunca. |
-| `retina.encodeWorkers` | host | núcleos − 2, mínimo 4 | Threads de codificação. |
-| `retina.singleSend` | host | desligado | Uma escrita por quadro em vez de uma por faixa. |
+| `retina.hud` / `hud` | host / visualizador | 0 | Overlay de estatísticas (`0` desligado, `1` resumo, `2` estágios). |
+| `present.dirtyBlit` | visualizador | ligado | Apresentação por blit apenas das faixas alteradas em 5K nativo. |
+| `present.vsync` | visualizador | desligado | Apresentação sem rasgo (relida a cada segundo; adiciona ~15–20 ms). |
+| `retina.bitDepth` | host | 10 | Sessão de 10 ou de 8 bits (troca ao vivo). |
+| `retina.encodeWorkers` | host | núcleos − 2, mínimo 4 | Threads do passe 2 na CPU (`retina.scanWorkers` limita o passe 1, padrão 2). |
 | `capture.queueDepth` | host | 3 | Fila do ScreenCaptureKit, de 3 a 8. |
-| `retina.bitDepth` | host | 10 | Sessão de 10 ou de 8 bits. |
 | `retina.socketReader` | visualizador | ligado | `SocketReader` para TCP simples. |
 | `retina.frameReader` | visualizador | ligado | `FrameReader` para TLS. |
-| `retina.gpuPhoto` | visualizador | ligado | Faixas de foto terminadas na GPU. |
-| `retina.gpuPhotoStrips` | visualizador | 10 | Número de faixas de foto a partir do qual o kernel de um passe assume. |
+| `retina.gpuPhoto` | visualizador | ligado | Faixas de foto e croma terminadas na GPU. |
 | `retina.decodeQoS` | visualizador | conforme o canal | `utility`, `default`, `initiated` ou `interactive`. |
 
 Outras chaves (`retina.gpuBatches`, `retina.gpuWorkers`, `retina.gpuMirror`, `retina.chunkReader`, `retina.pipelinedAck`, `retina.earlyAck`, `retina.readPriority`, …) existem como interruptores de medição; procure `UserDefaults` em `Sources/Media`.

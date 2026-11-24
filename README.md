@@ -10,24 +10,35 @@ DualScreen turns a second Mac, iPad or iPhone into a display for a Mac. Its main
 
 Developed and measured on **one pair of machines**: a MacBook Pro 16-inch (M4 Pro, macOS 15) as host and a 27-inch 5K iMac from 2017 (i5-7500, Radeon Pro 570, macOS 13) as viewer, joined by a Thunderbolt cable. Nothing else has been tested. The iOS app, the Finder and camera extensions, remote sessions through the relay and software updates are in the source but were not exercised in the work described below.
 
-### Measured: 5K host 0.5.9 + Legacy Display 0.9.9
+### Measured: 5K host 0.7.10 + Legacy Display 0.11.6
 
-Real 1080p video re-timed to 60 fps and scaled to full-screen 5K by the system player layer, plus synthetic scenes; 5–9 seconds each, 3 runs per row after discarding the first run after the host starts. "To screen" is the viewer's own time from the frame header to the display, median.
+Measured on the pair above (M4 Pro host → 2017 5K iMac over Thunderbolt Bridge, plain TCP, `RGB8`, `smart420LowBandwidth`, `present.vsync` off). Live desktop interaction (`Host.log` + `LegacyDisplay.log`) runs at **6.3–6.6 ms total delay p50** (2.5–2.6 ms host + 3.9 ms display, 0.2 ms iMac GPU, 2.4–3.5 ms host cold wake).
 
-| Content | Frames per second | Frame size | To screen |
+Paced host encoder benchmarks (unclamped, M4 Pro, `RETINA_GPU_MODE=adaptive`):
+
+| Workload | Host encode p50 / p95 | Host CPU (1 core) | Path |
 |---|---|---|---|
-| 60 fps video, full screen (clip 1) | 59.5–59.9 | 13 MB | 17 ms |
-| 60 fps video, full screen (clip 2) | 59.7 | 5 MB | 12 ms |
-| Typing | 59.1–59.9 | under 1 MB | 12 ms |
-| Whole screen scrolling | 57.6–59.8 | | 14 ms |
-| Video in a window | 57.2–59.8 | | 15–16 ms |
-| Scrolling inside a window | 55.0–58.4 | | 14 ms |
-| Full-screen crossfade | 59.0–60.2 | | 24 ms |
+| Unchanged 60 Hz | 1.32 / 1.75 ms | 15.3% | Hybrid (CPU) |
+| Typing 60 Hz | 1.72 / 2.55 ms | 19.8% | Hybrid (CPU) |
+| Typing 2 Hz (cold wake) | 1.71–4.48 ms | 1.5% | Hybrid (CPU) |
+| Desktop 9 strips 20 Hz | 4.99 / 6.42 ms | 1.9% | Hybrid (GPU) |
+| Full-screen scroll 60 Hz | 4.87 / 7.63 ms | 11.2% | Hybrid (GPU) |
+| Windowed 1080p video 60 Hz | 4.21 / 8.87 ms | 4.7% | Hybrid (GPU, Tile-Masked Tag 9) |
+| Full-screen 5K video 60 Hz | 6.46 / 10.22 ms | 4.3% | Hybrid (GPU, Tag 9 4:2:0) |
 
-- **Lossless is checked, not assumed.** The encoder and decoder round trip was compared byte for byte over 336 frames in 16 workloads and 10 encoder configurations (host 0.5.8), and over 231 frames in 9 workloads and 4 configurations after the change-scan rule of 0.5.9. Decoded frames read back from the viewer's GPU were compared by CRC-32 with the frames the host offered in about 40 end-to-end runs of the real host and viewer code, most of them over the cable. No mismatch was found.
-- **The cable carries about 14 Gbit/s** with a plain TCP stream and about 9.6 Gbit/s with TLS, which is why the cable session uses plain TCP (see [Security](#security)). A 60 fps session held up to about 20 MB per frame on that cable; 24.5 MB frames gave 50 fps. That ceiling was measured without screen capture.
-- **Test scenes flatter the capture.** macOS made a change readable 3.5 ms after it on the full-screen test pattern and 10 ms on a real desktop with a large app window in front, with 3–5% of frames dropped by the system. Add about 6 ms to the times above for real use.
-- **The first run after the host starts loses 7–23% of frames** in every scenario, on every version tried. The cause is not known.
+Viewer GPU decode + dirty-strip blit presentation on the 2017 iMac (Radeon Pro 570, 2 recycled `IOSurface` targets, bit-exact readback verified):
+
+| Workload | Decode + Present p50 / p95 | Present GPU p50 |
+|---|---|---|
+| Typing 10 Hz (idle GPU clocks) | 1.00 / 1.23 ms | 0.23 ms |
+| Typing 60 Hz | 0.22 / 1.74 ms | 0.06 ms |
+| Desktop 9 strips 15 Hz (idle clocks) | 2.96 / 5.05 ms | 0.75 ms |
+| Desktop 9 strips 60 Hz | 1.95 / 2.38 ms | 0.55 ms |
+| Full-screen scroll 60 Hz | 4.74 ms | 2.49 ms |
+| Full-screen 5K video 60 Hz | 6.51 / 6.80 ms | 2.49 ms |
+
+- **Bit-exactness and text sharpness are checked, not assumed.** All 57 release unit tests (`swift test -c release`, 3 optional benchmarks skipped, 0 failures) verify bit-exact agreement across `RetinaDecoder`, `RetinaFastDecoder`, `RetinaGPUDecoder`, and `RetinaGPUPresenter`, including zero-error 4:4:4 text/UI preservation in Smart modes (`smart422`, `smart420`, `smart420LowBandwidth`) and zero drift across live CPU↔GPU and quality-mode transitions.
+- **The cable carries about 14 Gbit/s** with a plain TCP stream and about 9.6 Gbit/s with TLS, which is why the cable session uses plain TCP (see [Security](#security)).
 - **Not measured:** other Macs, Wi-Fi sessions, iPad/iPhone, end-to-end latency from keypress to glass.
 
 How the 5K path works and every setting that changes it: [docs/5k-pipeline.md](docs/5k-pipeline.md).
@@ -72,7 +83,7 @@ Requirements: macOS with Xcode (built here with Xcode 26.3, Swift 6.2), Python 3
 swift build -c release                        # libraries and command-line checks
 Tools/package-mac.sh                          # Mac app, ad hoc signed unless SIGN_IDENTITY is set
 python3 Tools/package-legacy.py               # Legacy Display for older Macs
-Tools/stage-5k-host.sh 0.5.9 25 /tmp/staged   # the 5K host, arm64, into the folder you give
+Tools/stage-5k-host.sh 0.7.10 40 /tmp/staged  # the 5K host, arm64, into the folder you give
 python3 Tools/package-ios.py                  # iOS archive, unsigned
 (cd Relay && npm ci && npm test)              # relay tests
 DUALSCREEN_NATIVE_CAPTURE=1 DUALSCREEN_RETINA_BENCH=1 DUALSCREEN_CABLE_BENCH=1 DUALSCREEN_GIGABYTE=1 swift test -c release

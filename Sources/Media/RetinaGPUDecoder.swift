@@ -120,6 +120,11 @@
         /// One photo strip for the `retina_photo` kernel: `base` is the word offset of its region (`RetinaPhoto.unpack`)
         /// in the payload buffer, `mode` the record's layout byte.
         private struct PhotoCommand { var strip: UInt32, base: UInt32, mode: UInt32, pad: UInt32 }
+        /// One chroma strip (Tag 9 full-strip or tile-masked) for the 2-pass coalesced `retina_chroma_*` kernels.
+        private struct ChromaCommand {
+            var strip: UInt32, base: UInt32, mode: UInt32, blockCount: UInt32
+            var maskLo: UInt32, maskHi: UInt32, tileCount: UInt32, tableOff: UInt32
+        }
         private struct Copy { var source: UInt32, sourceIndex: UInt32, target: UInt32, targetIndex: UInt32 }
         private struct ChunkDesc { var srcOffset, srcSize, dstOffset, dstSize, flags, filter: UInt32 }
         static let maxChunks = F.count * RetinaChunked.count
@@ -132,7 +137,7 @@
                 let mode: MTLResourceOptions = RetinaGPUDecoder.managedStaging ? .storageModeManaged : .storageModeShared
                 // A strip takes at most a photo region (the largest job: `RetinaPhoto.regionBytes`, 4 KB over a raw strip).
                 guard let p = device.makeBuffer(length: RetinaGPUDecoder.jobBytes * F.count, options: mode),
-                      let c = device.makeBuffer(length: F.count * MemoryLayout<Command>.stride + 16 * 256,
+                      let c = device.makeBuffer(length: F.count * MemoryLayout<Command>.stride + 32 * 256,
                                                 options: .storageModeShared)
                 else { return nil }
                 guard let k = device.makeBuffer(length: 4 * F.count * MemoryLayout<Copy>.stride, options: .storageModeShared),
@@ -506,27 +511,37 @@
                 uint4 v = c.source == 0u ? prior[c.sourceIndex * N + gid.x] : stash[c.sourceIndex * N + gid.x];
                 if (c.target == 1u) { dst[c.targetIndex * N + gid.x] = v; } else { stash[c.targetIndex * N + gid.x] = v; }
             }
-            kernel void retina_reconstruct(device const uint* prior [[buffer(0)]], device uint* dst [[buffer(1)]],
-                                           device const uint* payload [[buffer(2)]], device const Command* cmds [[buffer(3)]],
+            kernel void retina_reconstruct(device const uint* prior [[buffer(0)]], device uint4* dst [[buffer(1)]],
+                                           device const uint4* payload [[buffer(2)]], device const Command* cmds [[buffer(3)]],
                                            uint3 gid [[thread_position_in_grid]]) {
-                uint x = gid.x, y = gid.y;
-                if (x >= W || y >= ROWS) return;
+                const uint W4 = W >> 2u;  // 1280 uint4s per row (32 per 128-px tile)
+                uint x4 = gid.x, y = gid.y;
+                if (x4 >= W4 || y >= ROWS) return;
                 Command c = cmds[gid.z];
                 uint row = c.strip * ROWS + y;
-                uint at = row * W + x;
-                if (c.mode == 1u) { dst[at] = prior[at] + payload[c.payload + y * W + x]; return; }
-                uint col = x >> 7u;
+                uint at4 = row * W4 + x4;
+                device const uint4* prior4 = reinterpret_cast<device const uint4*>(prior);
+                uint pay4 = c.payload >> 2u;
+                if (c.mode == 1u) { dst[at4] = prior4[at4] + payload[pay4 + y * W4 + x4]; return; }
+                uint col = x4 >> 5u;
                 uint bit = 1u << (col & 31u);
                 bool moved = ((col < 32u ? c.movedLo : c.movedHi) & bit) != 0u;
                 bool dirty = ((col < 32u ? c.dirtyLo : c.dirtyHi) & bit) != 0u;
-                int sx = int(x) + (moved ? c.dx : 0), sy = int(row) + (moved ? c.dy : 0);
-                uint value = prior[uint(sy) * W + uint(sx)];
+                int sx = int(x4 << 2u) + (moved ? c.dx : 0);
+                uint sy = uint(int(row) + (moved ? c.dy : 0));
+                uint4 value;
+                if ((uint(sx) & 3u) == 0u) {
+                    value = prior4[sy * W4 + (uint(sx) >> 2u)];
+                } else {
+                    device const uint* p = prior + sy * W + uint(sx);
+                    value = uint4(p[0], p[1], p[2], p[3]);
+                }
                 if (dirty) {
                     uint before = col < 32u ? popcount(c.dirtyLo & (bit - 1u))
                                             : popcount(c.dirtyLo) + popcount(c.dirtyHi & (bit - 1u));
-                    value += payload[c.payload + before * (ROWS * 128u) + y * 128u + (x & 127u)];
+                    value += payload[pay4 + before * (ROWS * 32u) + y * 32u + (x4 & 31u)];
                 }
-                dst[at] = value;
+                dst[at4] = value;
             }
             // Photo strips (RetinaPhoto): the CPU runs only the plane coder and leaves a region (RetinaPhoto.unpack)
             // with rows 0 and 1 finished, a table of the planes present per 2048-pixel block, and those planes; the
@@ -589,6 +604,77 @@
             }
             return """
 
+            // Piece 0 (rows 0-1, 5 blocks = 10,240 words) coalesced GPU unpack into private VRAM `work`,
+            // eliminating CPU bshuf + restore + uncached PCIe write-combined read-back in RetinaPhoto.unpack!
+            kernel void retina_photo_unpack0(device const uint* payload [[buffer(0)]], device uint* work [[buffer(1)]],
+                                             device const PhotoCmd* cmds [[buffer(2)]],
+                                             uint2 tgid [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+                uint b = tgid.x;
+                PhotoCmd c = cmds[tgid.y];
+                const uint layout = c.mode & 15u;
+                const uint m8 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x00FF0000u : 0u);
+                const uint m10 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x0FF00000u : 0u);
+                const uint present = payload[c.base + 2u * b + 1u];
+                device uint4* dst4 = reinterpret_cast<device uint4*>(work + c.base + b * 2048u);
+                if (present == 0u) {
+                    for (uint i = tid; i < 512u; i += 64u) dst4[i] = uint4(0u);
+                    return;
+                }
+                uint at = c.base + payload[c.base + 2u * b] + tid;
+                \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 64u; }" })
+                uint t;
+                \(swaps)
+                threadgroup uint blk[64 * 33];
+                const uint myBase = tid * 33u;
+                if (layout == 2u) {
+                    \(each { "blk[myBase + \($0)u] = p_join10(w\($0), m10);" })
+                } else if (layout == 0u) {
+                    \(each { "blk[myBase + \($0)u] = p_unzig10(w\($0));" })
+                } else {
+                    \(each { "blk[myBase + \($0)u] = p_unfold8(p_unzig8(w\($0)), m8);" })
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < 512u; i += 64u) {
+                    uint wIdx = i * 4u;
+                    uint g = wIdx >> 5u;
+                    uint r = wIdx & 31u;
+                    uint ldsAt = g * 33u + r;
+                    dst4[i] = uint4(blk[ldsAt], blk[ldsAt + 1u], blk[ldsAt + 2u], blk[ldsAt + 3u]);
+                }
+            }
+            // Row-0 horizontal prefix sum + row-1 vertical add in private VRAM `work` (1 TG of 64 threads per strip).
+            kernel void retina_photo_row0(device uint* work [[buffer(0)]], device const PhotoCmd* cmds [[buffer(1)]],
+                                          uint2 tgid [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+                PhotoCmd c = cmds[tgid.y];
+                const uint layout = c.mode & 15u;
+                const bool ten = (layout == 0u || layout == 2u);
+                const uint chunk = 80u;  // 5120 / 64
+                device uint* r0 = work + c.base + tid * chunk;
+                device uint* r1 = work + c.base + W + tid * chunk;
+                uint acc = 0u;
+                for (uint i = 0u; i < chunk; i++) {
+                    acc = ten ? p_add10(acc, r0[i]) : p_add8(acc, r0[i]);
+                    r0[i] = acc;
+                }
+                threadgroup uint sums[64];
+                sums[tid] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint s = acc;
+                for (uint d = 1u; d < 64u; d <<= 1u) {
+                    uint p = (tid >= d) ? sums[tid - d] : 0u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid >= d) { s = ten ? p_add10(s, p) : p_add8(s, p); sums[tid] = s; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                uint carry = (tid > 0u) ? sums[tid - 1u] : 0u;
+                for (uint i = 0u; i < chunk; i++) {
+                    uint v0 = (tid > 0u) ? (ten ? p_add10(r0[i], carry) : p_add8(r0[i], carry)) : r0[i];
+                    if (tid > 0u) r0[i] = v0;
+                    r1[i] = ten ? p_add10(v0, r1[i]) : p_add8(v0, r1[i]);
+                }
+            }
             kernel void retina_photo_rows(device const uint* payload [[buffer(0)]], device uint4* dst [[buffer(1)]],
                                           device const PhotoCmd* cmds [[buffer(2)]], uint3 gid [[thread_position_in_grid]]) {
                 if (gid.x >= W / 32u || gid.y >= ROWS - 2u) return;
@@ -598,7 +684,7 @@
                 const uint m10 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x0FF00000u : 0u);
                 const uint k = (gid.y + 2u) * W + gid.x * 32u, block = k >> 11u;
                 const uint at4 = (c.strip * (W * ROWS) + k) / 4u;
-                const uint table = c.base + 2u * W;
+                const uint table = c.base;
                 const uint present = payload[table + 2u * block + 1u];
                 if (present == 0u) {
                     for (uint q = 0u; q < 8u; q++) dst[at4 + q] = uint4(0u);
@@ -619,6 +705,7 @@
             }
             kernel void retina_photo_strip(device const uint* payload [[buffer(0)]], device uint4* dst [[buffer(1)]],
                                            device const PhotoCmd* cmds [[buffer(2)]], device const uint* codes [[buffer(3)]],
+                                           device const uint* work [[buffer(4)]],
                                            uint2 gid [[thread_position_in_grid]]) {
                 if (gid.x >= W / 32u) return;
                 PhotoCmd c = cmds[gid.y];
@@ -627,14 +714,14 @@
                 const uint m8 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x00FF0000u : 0u);
                 const uint m10 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x0FF00000u : 0u);
                 const uint x0 = gid.x * 32u, out4 = (c.strip * (W * ROWS) + x0) / 4u;
-                const uint table = c.base + 2u * W, lut = c.strip * 768u;
-                \(each { "uint a\($0) = payload[c.base + x0 + \($0)u];" })
+                const uint table = c.base, lut = c.strip * 768u;
+                \(each { "uint a\($0) = work[c.base + x0 + \($0)u];" })
                 if (ranked) {
                     \(pixels("out4") { "p_code(codes, lut, a\($0))" })
                 } else {
                     \(pixels("out4") { "a\($0)" })
                 }
-                \(each { "a\($0) = payload[c.base + W + x0 + \($0)u];" })
+                \(each { "a\($0) = work[c.base + W + x0 + \($0)u];" })
                 if (ranked) {
                     \(pixels("out4 + W / 4u") { "p_code(codes, lut, a\($0))" })
                 } else {
@@ -666,7 +753,7 @@
             static inline uint4 p_code4(device const uint* codes, uint lut, uint4 v) {
                 return uint4(p_code(codes, lut, v.x), p_code(codes, lut, v.y), p_code(codes, lut, v.z), p_code(codes, lut, v.w));
             }
-            kernel void retina_photo_columns(device const uint4* payload [[buffer(0)]], device uint4* dst [[buffer(1)]],
+            kernel void retina_photo_columns(device const uint4* work [[buffer(0)]], device uint4* dst [[buffer(1)]],
                                              device const PhotoCmd* cmds [[buffer(2)]], device const uint* codes [[buffer(3)]],
                                              uint2 gid [[thread_position_in_grid]]) {
                 if (gid.x >= W / 4u) return;
@@ -675,9 +762,9 @@
                 const bool ranked = layout == 3u, ten = layout == 0u || layout == 2u;
                 const uint out = c.strip * (W * ROWS / 4u) + gid.x, in = c.base / 4u + gid.x;
                 const uint lut = c.strip * 768u;
-                uint4 a = payload[in];
+                uint4 a = work[in];
                 dst[out] = ranked ? p_code4(codes, lut, a) : a;
-                a = payload[in + W / 4u];
+                a = work[in + W / 4u];
                 dst[out + W / 4u] = ranked ? p_code4(codes, lut, a) : a;
                 for (uint y = 2u; y < ROWS; y++) {
                     const uint i = out + y * (W / 4u);
@@ -685,6 +772,248 @@
                     if (ten) { a = ((a & 0x5FF7FDFFu) + (d & 0x5FF7FDFFu)) ^ ((a ^ d) & 0xA0080200u); }
                     else { a = ((a & 0x7F7F7F7Fu) + (d & 0x7F7F7F7Fu)) ^ ((a ^ d) & 0x80808080u); }
                     dst[i] = ranked ? p_code4(codes, lut, a) : a;
+                }
+            }
+            static inline uint c_pack_px(int r, int g, int b, bool depth8) {
+                uint ur = uint(clamp(r, 0, 255));
+                uint ug = uint(clamp(g, 0, 255));
+                uint ub = uint(clamp(b, 0, 255));
+                if (depth8) return 0xFF000000u | (ur << 16u) | (ug << 8u) | ub;
+                return 0xC0000000u | (((ur << 2u) | (ur >> 6u)) << 20u)
+                                   | (((ug << 2u) | (ug >> 6u)) << 10u)
+                                   | ((ub << 2u) | (ub >> 6u));
+            }
+            static inline uint c_ycocg(uint Y, uint Co, uint Cg, bool depth8) {
+                int y = int(Y), co = int(Co) - 128, cg = int(Cg) - 128, t = y - cg;
+                return c_pack_px(t + co, y + cg, t - co, depth8);
+            }
+            static inline uint2 c_pair422(uint w, bool depth8) {
+                uint y0 = w & 0xFFu, y1 = (w >> 8u) & 0xFFu, co = (w >> 16u) & 0xFFu, cg = (w >> 24u) & 0xFFu;
+                return uint2(c_ycocg(y0, co, cg, depth8), c_ycocg(y1, co, cg, depth8));
+            }
+            static inline uint4 c_quad420(uint lw, uint cw, bool depth8, bool predicted) {
+                if (predicted) {
+                    lw = p_add8(lw, lw << 8u);
+                    lw = p_add8(lw, lw << 16u);
+                    cw = p_add8(cw, cw << 16u);
+                }
+                uint co0 = cw & 0xFFu, cg0 = (cw >> 8u) & 0xFFu, co1 = (cw >> 16u) & 0xFFu, cg1 = (cw >> 24u) & 0xFFu;
+                return uint4(c_ycocg(lw & 0xFFu, co0, cg0, depth8),
+                             c_ycocg((lw >> 8u) & 0xFFu, co0, cg0, depth8),
+                             c_ycocg((lw >> 16u) & 0xFFu, co1, cg1, depth8),
+                             c_ycocg((lw >> 24u) & 0xFFu, co1, cg1, depth8));
+            }
+            struct ChromaCmd {
+                uint strip;
+                uint base;
+                uint mode;
+                uint blockCount;
+                uint maskLo;
+                uint maskHi;
+                uint tileCount;
+                uint tableOff;
+            };
+            // Pass 1 (all Tag 9 formats: full 4:2:2, full 4:2:0, tile-masked 4:2:2, tile-masked 4:2:0):
+            // 1 TG of 64 threads = 1 block of 2048 words. All 64 lanes read 64 consecutive uints per present plane
+            // (coalesced 256B PCIe bursts), transpose + unzigzag into padded bank-conflict-free LDS, and store 16B
+            // coalesced uint4 bursts to private VRAM (`work`). Handles ALL blocks (including piece 0!).
+            kernel void retina_chroma_unpack(device const uint* payload [[buffer(0)]],
+                                             device uint* work [[buffer(1)]],
+                                             device const ChromaCmd* cmds [[buffer(2)]],
+                                             uint2 tgid [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+                uint b = tgid.x;
+                ChromaCmd c = cmds[tgid.y];
+                if (b >= c.blockCount) return;
+                const uint table = c.base + c.tableOff;
+                const uint present = payload[table + 2u * b + 1u];
+                device uint4* dst4 = reinterpret_cast<device uint4*>(work + c.base + b * 2048u);
+                if (present == 0u) {
+                    for (uint i = tid; i < 512u; i += 64u) dst4[i] = uint4(0u);
+                    return;
+                }
+                uint at = c.base + payload[table + 2u * b] + tid;
+                \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 64u; }" })
+                uint t;
+                \(swaps)
+                // Stride-33 padded LDS eliminates 32-way bank conflicts during transposed writeback.
+                threadgroup uint blk[64 * 33];
+                const uint myBase = tid * 33u;
+                \(each { "blk[myBase + \($0)u] = p_unzig8(w\($0));" })
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < 512u; i += 64u) {
+                    uint wIdx = i * 4u;
+                    uint g = wIdx >> 5u;
+                    uint r = wIdx & 31u;
+                    uint ldsAt = g * 33u + r;
+                    dst4[i] = uint4(blk[ldsAt], blk[ldsAt + 1u], blk[ldsAt + 2u], blk[ldsAt + 3u]);
+                }
+            }
+            // Pass 1.5 (Full-strip row-0 horizontal prefix sum in VRAM): 1 TG of 64 threads per row
+            // (1 row of 2560 words for 4:2:2; 2 rows of 1280 words for 4:2:0 luma + chroma). < 0.04 ms for 45 strips!
+            kernel void retina_chroma_row0(device uint* work [[buffer(0)]],
+                                           device const ChromaCmd* cmds [[buffer(1)]],
+                                           uint2 tgid [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+                ChromaCmd c = cmds[tgid.y];
+                if ((c.mode & 8u) != 0u) return;
+                const bool is420 = (c.mode & 1u) != 0u;
+                const uint rowOff = (tgid.x == 0u) ? 0u : 81920u;
+                const uint chunk = is420 ? 20u : 40u;
+                device uint* row = work + c.base + rowOff + tid * chunk;
+                uint acc = 0u;
+                for (uint i = 0u; i < chunk; i++) {
+                    acc = p_add8(acc, row[i]);
+                    row[i] = acc;
+                }
+                threadgroup uint sums[64];
+                sums[tid] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint s = acc;
+                for (uint d = 1u; d < 64u; d <<= 1u) {
+                    uint p = (tid >= d) ? sums[tid - d] : 0u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid >= d) { s = p_add8(s, p); sums[tid] = s; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (tid > 0u) {
+                    uint carry = sums[tid - 1u];
+                    for (uint i = 0u; i < chunk; i++) row[i] = p_add8(row[i], carry);
+                }
+            }
+            // Pass 2A (YCoCg 4:2:2): 40 TGs x 64 threads = 2560 coalesced threads/strip (1 thread per pixel pair).
+            // Reads 100% from private VRAM `work` (zero PCIe reads in Pass 2!).
+            kernel void retina_chroma422_columns(device const uint* work [[buffer(0)]],
+                                                 device const uint2* prior2 [[buffer(1)]],
+                                                 device uint2* dst2 [[buffer(2)]],
+                                                 device const ChromaCmd* cmds [[buffer(3)]],
+                                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+                ChromaCmd c = cmds[tgid.y];
+                const bool d8 = (c.mode & 2u) != 0u;
+                const uint col = tgid.x;
+                const uint xPair = col * 64u + tid;
+                const uint outBase = c.strip * (ROWS * 2560u) + xPair;
+                if ((c.mode & 8u) == 0u) {
+                    uint a = work[c.base + xPair];
+                    dst2[outBase] = c_pair422(a, d8);
+                    for (uint y = 1u; y < ROWS; y++) {
+                        a = p_add8(a, work[c.base + y * 2560u + xPair]);
+                        dst2[outBase + y * 2560u] = c_pair422(a, d8);
+                    }
+                    return;
+                }
+                const uint bit = 1u << (col & 31u);
+                const bool isDirty = ((col < 32u ? c.maskLo : c.maskHi) & bit) != 0u;
+                if (!isDirty) {
+                    for (uint y = 0u; y < ROWS; y++) {
+                        dst2[outBase + y * 2560u] = prior2[outBase + y * 2560u];
+                    }
+                    return;
+                }
+                const uint tileIdx = (col < 32u) ? popcount(c.maskLo & (bit - 1u))
+                                                 : popcount(c.maskLo) + popcount(c.maskHi & (bit - 1u));
+                const uint tBase = c.base + tileIdx * 4096u;
+                threadgroup uint row0[64];
+                uint v = work[tBase + tid];
+                row0[tid] = v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint d = 1u; d < 64u; d <<= 1u) {
+                    uint prevV = (tid >= d) ? row0[tid - d] : 0u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid >= d) { v = p_add8(v, prevV); row0[tid] = v; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                uint a = v;
+                dst2[outBase] = c_pair422(a, d8);
+                for (uint y = 1u; y < ROWS; y++) {
+                    a = p_add8(a, work[tBase + y * 64u + tid]);
+                    dst2[outBase + y * 2560u] = c_pair422(a, d8);
+                }
+            }
+            // Pass 2B (YCoCg 4:2:0): 20 TGs x 64 threads = 1280 coalesced threads/strip (1 thread per 4-pixel quad,
+            // 2 tiles per wave64). Reads 100% from private VRAM `work` (zero PCIe reads in Pass 2!).
+            kernel void retina_chroma420_columns(device const uint* work [[buffer(0)]],
+                                                 device const uint4* prior4 [[buffer(1)]],
+                                                 device uint4* dst4 [[buffer(2)]],
+                                                 device const ChromaCmd* cmds [[buffer(3)]],
+                                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+                ChromaCmd c = cmds[tgid.y];
+                const bool d8 = (c.mode & 2u) != 0u;
+                const bool pred = (c.mode & 4u) != 0u;
+                const uint xWord = tgid.x * 64u + tid;
+                const uint outBase = c.strip * (ROWS * 1280u) + xWord;
+                if ((c.mode & 8u) == 0u) {
+                    uint cAcc = work[c.base + 81920u + xWord];
+                    uint lAcc = work[c.base + xWord];
+                    for (uint cy = 0u; cy < 32u; cy++) {
+                        if (cy > 0u) {
+                            cAcc = p_add8(cAcc, work[c.base + 81920u + cy * 1280u + xWord]);
+                            lAcc = p_add8(lAcc, work[c.base + (2u * cy) * 1280u + xWord]);
+                        }
+                        uint y0 = cy * 2u;
+                        dst4[outBase + y0 * 1280u] = c_quad420(lAcc, cAcc, d8, pred);
+                        uint y1 = y0 + 1u;
+                        lAcc = p_add8(lAcc, work[c.base + y1 * 1280u + xWord]);
+                        dst4[outBase + y1 * 1280u] = c_quad420(lAcc, cAcc, d8, pred);
+                    }
+                    return;
+                }
+                const uint col0 = tgid.x * 2u;
+                const uint col1 = col0 + 1u;
+                const bool dirty0 = ((col0 < 32u ? c.maskLo : c.maskHi) & (1u << (col0 & 31u))) != 0u;
+                const bool dirty1 = ((col1 < 32u ? c.maskLo : c.maskHi) & (1u << (col1 & 31u))) != 0u;
+                if (!dirty0 && !dirty1) {
+                    for (uint y = 0u; y < ROWS; y++) {
+                        dst4[outBase + y * 1280u] = prior4[outBase + y * 1280u];
+                    }
+                    return;
+                }
+                const uint col = col0 + (tid >> 5u);
+                const uint lx = tid & 31u;
+                const uint bit = 1u << (col & 31u);
+                const bool isDirty = ((col < 32u ? c.maskLo : c.maskHi) & bit) != 0u;
+                const uint tileIdx = isDirty
+                    ? ((col < 32u) ? popcount(c.maskLo & (bit - 1u))
+                                   : popcount(c.maskLo) + popcount(c.maskHi & (bit - 1u)))
+                    : 0u;
+                const uint lBase = c.base + tileIdx * 2048u;
+                const uint cBase = c.base + c.tileCount * 2048u + tileIdx * 1024u;
+                threadgroup uint r0L[64];
+                threadgroup uint r0C[64];
+                uint lv = isDirty ? work[lBase + lx] : 0u;
+                uint cv = isDirty ? work[cBase + lx] : 0u;
+                r0L[tid] = lv;
+                r0C[tid] = cv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint d = 1u; d < 32u; d <<= 1u) {
+                    uint pL = (lx >= d) ? r0L[tid - d] : 0u;
+                    uint pC = (lx >= d) ? r0C[tid - d] : 0u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (lx >= d) {
+                        lv = p_add8(lv, pL); r0L[tid] = lv;
+                        cv = p_add8(cv, pC); r0C[tid] = cv;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (!isDirty) {
+                    for (uint y = 0u; y < ROWS; y++) {
+                        dst4[outBase + y * 1280u] = prior4[outBase + y * 1280u];
+                    }
+                    return;
+                }
+                uint cAcc = cv, lAcc = lv;
+                for (uint cy = 0u; cy < 32u; cy++) {
+                    if (cy > 0u) {
+                        cAcc = p_add8(cAcc, work[cBase + cy * 32u + lx]);
+                        lAcc = p_add8(lAcc, work[lBase + (2u * cy) * 32u + lx]);
+                    }
+                    uint y0 = cy * 2u;
+                    dst4[outBase + y0 * 1280u] = c_quad420(lAcc, cAcc, d8, pred);
+                    uint y1 = y0 + 1u;
+                    lAcc = p_add8(lAcc, work[lBase + y1 * 32u + lx]);
+                    dst4[outBase + y1 * 1280u] = c_quad420(lAcc, cAcc, d8, pred);
                 }
             }
             """
@@ -699,7 +1028,14 @@
         private let copyPipeline: MTLComputePipelineState
         /// The photo kernels: nil when `retina.gpuPhoto` is NO (or a kernel did not build): photo strips are then
         /// decoded entirely on the CPU and uploaded like raw strips.
-        private let photoPipeline: (strip: MTLComputePipelineState, rows: MTLComputePipelineState, columns: MTLComputePipelineState)?
+        private let photoPipeline: (unpack0: MTLComputePipelineState, row0: MTLComputePipelineState,
+                                    strip: MTLComputePipelineState, rows: MTLComputePipelineState,
+                                    columns: MTLComputePipelineState)?
+        /// The chroma kernels (`RetinaChroma`, tag 9): coalesced unpack -> row0 prefix sum -> 4:2:2 / 4:2:0 columns.
+        private let chromaPipeline: (unpack: MTLComputePipelineState, row0: MTLComputePipelineState,
+                                     c422: MTLComputePipelineState, c420: MTLComputePipelineState)?
+        /// Private VRAM work buffer for GPU photo row0 + 2-pass chroma unpack (aliases `mirror` when allocated).
+        private let chromaWork: MTLBuffer?
         /// Frames with at least this many photo strips use `retina_photo_strip` (`retina.gpuPhotoStrips` to move it).
         /// On the Radeon Pro 570 the one-pass kernel wins from about 10 strips (11 strips of a video window: 3.0
         /// against 3.2 ms; 12 full strips: 3.3 against 3.8) and loses below (6 strips: 2.8 against 2.5).
@@ -770,23 +1106,48 @@
             guard slots.count == 2 else { return nil }
             self.pipeline = pipeline
             self.copyPipeline = copyPipeline
-            if Self.photoKernel, RetinaPhoto.regionBytes <= Self.jobBytes,
+            // One private buffer mirrors the staging layout: residual regions, photo/chroma unpack scratch, and compressed chunks never overlap.
+            let mirrorBuffer = Self.mirrorPayload
+                ? device.makeBuffer(length: slots[0].payload.length, options: .storageModePrivate) : nil
+            mirror = mirrorBuffer
+            let workBuf = Self.photoKernel
+                ? (mirrorBuffer ?? device.makeBuffer(length: slots[0].payload.length, options: .storageModePrivate))
+                : nil
+            if Self.photoKernel, RetinaPhoto.regionBytes <= Self.jobBytes, workBuf != nil,
+               let unpack0 = library.makeFunction(name: "retina_photo_unpack0").flatMap({ try? device.makeComputePipelineState(function: $0) }),
+               unpack0.maxTotalThreadsPerThreadgroup >= 64,
+               let row0 = library.makeFunction(name: "retina_photo_row0").flatMap({ try? device.makeComputePipelineState(function: $0) }),
+               row0.maxTotalThreadsPerThreadgroup >= 64,
                let strip = library.makeFunction(name: "retina_photo_strip").flatMap({ try? device.makeComputePipelineState(function: $0) }),
                strip.maxTotalThreadsPerThreadgroup >= 32,
                let rows = library.makeFunction(name: "retina_photo_rows").flatMap({ try? device.makeComputePipelineState(function: $0) }),
                let columns = library.makeFunction(name: "retina_photo_columns").flatMap({ try? device.makeComputePipelineState(function: $0) }),
                rows.maxTotalThreadsPerThreadgroup >= 64, columns.maxTotalThreadsPerThreadgroup >= 64,
                let codes = device.makeBuffer(length: F.count * RetinaPhoto.lutWords * 4, options: .storageModePrivate) {
-                photoPipeline = (strip, rows, columns)
+                photoPipeline = (unpack0, row0, strip, rows, columns)
                 photoCodes = codes
             } else {
                 photoPipeline = nil
                 photoCodes = nil
             }
-            // One private buffer mirrors the staging layout: residual regions and compressed chunk bytes never overlap.
-            let mirrorBuffer = Self.mirrorPayload
-                ? device.makeBuffer(length: slots[0].payload.length, options: .storageModePrivate) : nil
-            mirror = mirrorBuffer
+            if Self.photoKernel,
+               RetinaChroma.region422Bytes <= Self.jobBytes, RetinaChroma.region420Bytes <= Self.jobBytes,
+               RetinaChroma.regionMaskedBytes <= Self.jobBytes,
+               let unpack = library.makeFunction(name: "retina_chroma_unpack").flatMap({ try? device.makeComputePipelineState(function: $0) }),
+               unpack.maxTotalThreadsPerThreadgroup >= 64,
+               let row0 = library.makeFunction(name: "retina_chroma_row0").flatMap({ try? device.makeComputePipelineState(function: $0) }),
+               row0.maxTotalThreadsPerThreadgroup >= 64,
+               let c422 = library.makeFunction(name: "retina_chroma422_columns").flatMap({ try? device.makeComputePipelineState(function: $0) }),
+               c422.maxTotalThreadsPerThreadgroup >= 64,
+               let c420 = library.makeFunction(name: "retina_chroma420_columns").flatMap({ try? device.makeComputePipelineState(function: $0) }),
+               c420.maxTotalThreadsPerThreadgroup >= 64,
+               let workBuf {
+                chromaPipeline = (unpack, row0, c422, c420)
+                chromaWork = workBuf
+            } else {
+                chromaPipeline = nil
+                chromaWork = workBuf
+            }
             if chunks {
                 guard let chunkLibrary = try? device.makeLibrary(source: Self.chunkSource, options: nil),
                       let lz4 = chunkLibrary.makeFunction(name: "lz4_decode_chunks"),
@@ -815,7 +1176,7 @@
             }
         }
 
-        private enum Kind { case raw, plain, horizontal, temporal, motion, photo, planes }
+        private enum Kind { case raw, plain, horizontal, temporal, motion, photo, planes, chromaCPU, chromaPlanes }
         private struct Job { let strip: Int; let data: Data; let kind: Kind; let offset: Int; let expected: Int }
         /// Frames with at least `batchThreshold` CPU jobs are split into `batchCount` command buffers
         /// (`defaults write <app> retina.gpuBatches -int 1` turns batching off).
@@ -865,6 +1226,12 @@
                             guard let bytes = RetinaPhoto.unpack(raw, region: out) else { return false }
                             used[index] = bytes
                             return true
+                        case .chromaCPU:
+                            return RetinaChroma.decode(raw, dst: out)
+                        case .chromaPlanes:
+                            guard let bytes = RetinaChroma.unpack(raw, region: out) else { return false }
+                            used[index] = bytes
+                            return true
                         case .plain, .horizontal, .temporal:
                             guard compression_decode_buffer(out.assumingMemoryBound(to: UInt8.self), job.expected + 1,
                                                             input + 1, raw.count - 1, nil, COMPRESSION_LZ4) == job.expected
@@ -898,6 +1265,8 @@
             // Every upload and kernel command names the CPU job that fills its staging bytes (-1: none needed).
             var jobs = [Job](), uploads = [(strip: Int, offset: Int, job: Int)](), commands = [Command](), commandJob = [Int]()
             var photoCommands = [PhotoCommand](), photoJob = [Int]()
+            var chroma422Commands = [ChromaCommand](), chroma422Job = [Int]()
+            var chroma420Commands = [ChromaCommand](), chroma420Job = [Int]()
             var offset = 0
             let columns = F.width / 128, valid: UInt64 = (1 << UInt64(F.width / 128)) - 1
             var records = frame.strips.makeIterator()
@@ -965,8 +1334,53 @@
                     }
                     continue
                 }
-                guard strip.count > 1, tag == 1 || tag == 2 || (tag == 3 && next > 0) || tag == RetinaPhoto.tag
+                guard strip.count > 1,
+                      tag == 1 || tag == 2 || (tag == 3 && next > 0) || tag == RetinaPhoto.tag || tag == RetinaChroma.tag
                 else { throw VideoError.invalidFrame }
+                if tag == RetinaChroma.tag {
+                    let mode = strip[strip.startIndex + 1]
+                    guard RetinaChroma.supportsMode(mode) else { throw VideoError.invalidFrame }
+                    let is420 = (mode & 1) != 0
+                    let isMasked = (mode & RetinaChroma.tileMaskedBit) != 0
+                    if chromaPipeline != nil {
+                        let cmd: ChromaCommand
+                        let expected: Int
+                        if isMasked {
+                            guard next > 0, let h = strip.withUnsafeBytes({ RetinaChroma.parseMaskedHeader($0) }) else {
+                                throw VideoError.invalidFrame
+                            }
+                            cmd = ChromaCommand(strip: UInt32(i), base: UInt32(offset / 4), mode: UInt32(mode),
+                                                blockCount: UInt32(h.blockCount), maskLo: h.maskLo, maskHi: h.maskHi,
+                                                tileCount: UInt32(h.tileCount), tableOff: UInt32(RetinaChroma.regionMaskedTable))
+                            expected = RetinaChroma.regionMaskedBytes
+                        } else if is420 {
+                            cmd = ChromaCommand(strip: UInt32(i), base: UInt32(offset / 4), mode: UInt32(mode),
+                                                blockCount: UInt32(RetinaChroma.blocks420), maskLo: 0xFFFF_FFFF, maskHi: 0xFF,
+                                                tileCount: 40, tableOff: UInt32(RetinaChroma.region420Table))
+                            expected = RetinaChroma.region420Bytes
+                        } else {
+                            cmd = ChromaCommand(strip: UInt32(i), base: UInt32(offset / 4), mode: UInt32(mode),
+                                                blockCount: UInt32(RetinaChroma.blocks422), maskLo: 0xFFFF_FFFF, maskHi: 0xFF,
+                                                tileCount: 40, tableOff: UInt32(RetinaChroma.region422Table))
+                            expected = RetinaChroma.region422Bytes
+                        }
+                        if is420 {
+                            chroma420Commands.append(cmd)
+                            chroma420Job.append(jobs.count)
+                        } else {
+                            chroma422Commands.append(cmd)
+                            chroma422Job.append(jobs.count)
+                        }
+                        jobs.append(Job(strip: i, data: strip, kind: .chromaPlanes, offset: offset, expected: expected))
+                        offset += Self.jobBytes
+                    } else {
+                        guard !isMasked else { throw VideoError.invalidFrame }
+                        uploads.append((i, offset, jobs.count))
+                        jobs.append(Job(strip: i, data: strip, kind: .chromaCPU, offset: offset, expected: F.stripBytes))
+                        offset += F.stripBytes + 256
+                    }
+                    continue
+                }
                 let kind: Kind = tag == 1 ? .plain : tag == 2 ? .horizontal : tag == 3 ? .temporal : .photo
                 if kind == .photo, photoPipeline != nil {
                     photoCommands.append(PhotoCommand(strip: UInt32(i), base: UInt32(offset / 4),
@@ -1071,6 +1485,8 @@
                 let batchCommands = batchCommandIndices.map { commands[$0] }
                 let batchCommandJobs = batchCommandIndices.map { commandJob[$0] }.filter { $0 >= 0 }
                 let batchPhoto = photoCommands.indices.filter { range.contains(photoJob[$0]) }
+                let batchChroma422 = chroma422Commands.indices.filter { range.contains(chroma422Job[$0]) }
+                let batchChroma420 = chroma420Commands.indices.filter { range.contains(chroma420Job[$0]) }
                 // Whole-strip VRAM copies of batch 0: carry (prior -> dst), REUSE (stash -> dst), STASH (prior -> stash).
                 // Disjoint targets: carry and REUSE strips are not uploaded or reconstructed; stash slots differ.
                 var copies = [Copy]()
@@ -1082,18 +1498,6 @@
                     for s in stashes { copies.append(Copy(source: 0, sourceIndex: UInt32(s.strip), target: 2, targetIndex: UInt32(s.slot))) }
                 }
                 let kernelCopies = Self.copyKernel && !copies.isEmpty
-                if kernelCopies {
-                    guard let encoder = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                    copies.withUnsafeBytes { memcpy(slot.copies.contents(), $0.baseAddress!, $0.count) }
-                    encoder.setComputePipelineState(copyPipeline)
-                    encoder.setBuffer(prior, offset: 0, index: 0)
-                    encoder.setBuffer(dst, offset: 0, index: 1)
-                    encoder.setBuffer(cache ?? dst, offset: 0, index: 2)
-                    encoder.setBuffer(slot.copies, offset: 0, index: 3)
-                    encoder.dispatchThreadgroups(MTLSize(width: F.stripBytes / 16 / 256, height: copies.count, depth: 1),
-                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                    encoder.endEncoding()
-                }
                 // A missing encoder must fail the frame: committing half the work would corrupt every later frame.
                 let chunkWork = batch == 0 && !descs.isEmpty
                 if chunkWork {
@@ -1144,95 +1548,174 @@
                     }
                     blit.endEncoding()
                 }
-                if chunkWork, let compressed, let lz4Pipeline, let horizontalPipeline {
-                    guard let encoder = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                    encoder.setComputePipelineState(lz4Pipeline)
-                    encoder.setBuffer(compressed, offset: 0, index: 0)
-                    encoder.setBuffer(slot.chunkDescs, offset: 0, index: 1)
-                    encoder.setBuffer(dst, offset: 0, index: 2)
-                    encoder.setBuffer(slot.chunkStatus, offset: 0, index: 3)
-                    encoder.dispatchThreadgroups(MTLSize(width: descs.count, height: 1, depth: 1),
+                // Consolidate all compute stages for this batch (VRAM strip copy, chunked LZ4/horizontal/temporal,
+                // motion/temporal reconstruct, photo, chroma422, chroma420) into ONE compute command encoder to avoid
+                // redundant encoder-switch flushes on discrete GPUs.
+                let hasChunkCompute = chunkWork && compressed != nil && lz4Pipeline != nil && horizontalPipeline != nil
+                let hasPhotoCompute = !batchPhoto.isEmpty && photoPipeline != nil && photoCodes != nil && chromaWork != nil
+                let hasChroma422 = !batchChroma422.isEmpty && chromaPipeline != nil && chromaWork != nil
+                let hasChroma420 = !batchChroma420.isEmpty && chromaPipeline != nil && chromaWork != nil
+                if kernelCopies || hasChunkCompute || !batchCommands.isEmpty || hasPhotoCompute || hasChroma422 || hasChroma420 {
+                    guard let enc = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
+                    if kernelCopies {
+                        copies.withUnsafeBytes { memcpy(slot.copies.contents(), $0.baseAddress!, $0.count) }
+                        enc.setComputePipelineState(copyPipeline)
+                        enc.setBuffer(prior, offset: 0, index: 0)
+                        enc.setBuffer(dst, offset: 0, index: 1)
+                        enc.setBuffer(cache ?? dst, offset: 0, index: 2)
+                        enc.setBuffer(slot.copies, offset: 0, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: F.stripBytes / 16 / 256, height: copies.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    if hasChunkCompute, let compressed, let lz4Pipeline, let horizontalPipeline {
+                        enc.setComputePipelineState(lz4Pipeline)
+                        enc.setBuffer(compressed, offset: 0, index: 0)
+                        enc.setBuffer(slot.chunkDescs, offset: 0, index: 1)
+                        enc.setBuffer(dst, offset: 0, index: 2)
+                        enc.setBuffer(slot.chunkStatus, offset: 0, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: descs.count, height: 1, depth: 1),
                                                  threadsPerThreadgroup: MTLSize(width: lz4Pipeline.threadExecutionWidth,
                                                                                 height: 1, depth: 1))
-                    encoder.endEncoding()
-                    if !horizontalDescs.isEmpty {
-                        guard let scan = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                        scan.setComputePipelineState(horizontalPipeline)
-                        scan.setBuffer(dst, offset: 0, index: 0)
-                        scan.setBuffer(slot.horizontalDescs, offset: 0, index: 1)
-                        scan.dispatchThreadgroups(MTLSize(width: horizontalDescs.count, height: 1, depth: 1),
-                                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                        scan.endEncoding()
+                        if !horizontalDescs.isEmpty {
+                            enc.setComputePipelineState(horizontalPipeline)
+                            enc.setBuffer(dst, offset: 0, index: 0)
+                            enc.setBuffer(slot.horizontalDescs, offset: 0, index: 1)
+                            enc.dispatchThreadgroups(MTLSize(width: horizontalDescs.count, height: 1, depth: 1),
+                                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                        }
+                        if !temporalCommands.isEmpty {
+                            let stride = MemoryLayout<Command>.stride
+                            temporalCommands.withUnsafeBytes {
+                                memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
+                            }
+                            enc.setComputePipelineState(pipeline)
+                            enc.setBuffer(prior, offset: 0, index: 0)
+                            enc.setBuffer(dst, offset: 0, index: 1)
+                            enc.setBuffer(dst, offset: 0, index: 2)
+                            enc.setBuffer(slot.commands, offset: commandOffset, index: 3)
+                            enc.dispatchThreadgroups(MTLSize(width: F.width / 4 / 64, height: F.rows / 4, depth: temporalCommands.count),
+                                                     threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
+                            commandOffset += (temporalCommands.count * stride + 255) / 256 * 256
+                        }
                     }
-                    if !temporalCommands.isEmpty {
-                        guard let add = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
+                    if !batchCommands.isEmpty {
                         let stride = MemoryLayout<Command>.stride
-                        temporalCommands.withUnsafeBytes {
+                        batchCommands.withUnsafeBytes {
                             memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
                         }
-                        add.setComputePipelineState(pipeline)
-                        add.setBuffer(prior, offset: 0, index: 0)
-                        add.setBuffer(dst, offset: 0, index: 1)
-                        add.setBuffer(dst, offset: 0, index: 2)
-                        add.setBuffer(slot.commands, offset: commandOffset, index: 3)
-                        add.dispatchThreadgroups(MTLSize(width: F.width / 64, height: F.rows / 4, depth: temporalCommands.count),
+                        enc.setComputePipelineState(pipeline)
+                        enc.setBuffer(prior, offset: 0, index: 0)
+                        enc.setBuffer(dst, offset: 0, index: 1)
+                        enc.setBuffer(mirror ?? slot.payload, offset: 0, index: 2)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: F.width / 4 / 64, height: F.rows / 4, depth: batchCommands.count),
                                                  threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
-                        add.endEncoding()
-                        commandOffset += (temporalCommands.count * stride + 255) / 256 * 256
+                        commandOffset += (batchCommands.count * stride + 255) / 256 * 256
                     }
-                }
-                if !batchCommands.isEmpty {
-                    guard let encoder = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                    let stride = MemoryLayout<Command>.stride
-                    batchCommands.withUnsafeBytes {
-                        memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
-                    }
-                    encoder.setComputePipelineState(pipeline)
-                    encoder.setBuffer(prior, offset: 0, index: 0)
-                    encoder.setBuffer(dst, offset: 0, index: 1)
-                    encoder.setBuffer(mirror ?? slot.payload, offset: 0, index: 2)
-                    encoder.setBuffer(slot.commands, offset: commandOffset, index: 3)
-                    encoder.dispatchThreadgroups(MTLSize(width: F.width / 64, height: F.rows / 4, depth: batchCommands.count),
-                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
-                    encoder.endEncoding()
-                    commandOffset += (batchCommands.count * stride + 255) / 256 * 256
-                }
-                if !batchPhoto.isEmpty, let photoPipeline, let photoCodes {
-                    let stride = MemoryLayout<PhotoCommand>.stride
-                    batchPhoto.map { photoCommands[$0] }.withUnsafeBytes {
-                        memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
-                    }
-                    if onePassPhoto {
-                        guard let strips = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                        strips.setComputePipelineState(photoPipeline.strip)
-                        strips.setBuffer(slot.payload, offset: 0, index: 0)
-                        strips.setBuffer(dst, offset: 0, index: 1)
-                        strips.setBuffer(slot.commands, offset: commandOffset, index: 2)
-                        strips.setBuffer(photoCodes, offset: 0, index: 3)
-                        strips.dispatchThreadgroups(MTLSize(width: F.width / 32 / 32, height: batchPhoto.count, depth: 1),
-                                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                        strips.endEncoding()
-                    } else {
-                        guard let rows = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                        rows.setComputePipelineState(photoPipeline.rows)
-                        rows.setBuffer(slot.payload, offset: 0, index: 0)
-                        rows.setBuffer(dst, offset: 0, index: 1)
-                        rows.setBuffer(slot.commands, offset: commandOffset, index: 2)
-                        // Rows 2 to 63 of every strip, 32 columns a thread.
-                        rows.dispatchThreadgroups(MTLSize(width: F.width / 32 / 32, height: (F.rows - 2) / 2, depth: batchPhoto.count),
-                                                  threadsPerThreadgroup: MTLSize(width: 32, height: 2, depth: 1))
-                        rows.endEncoding()
-                        guard let columns = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
-                        columns.setComputePipelineState(photoPipeline.columns)
-                        columns.setBuffer(slot.payload, offset: 0, index: 0)
-                        columns.setBuffer(dst, offset: 0, index: 1)
-                        columns.setBuffer(slot.commands, offset: commandOffset, index: 2)
-                        columns.setBuffer(photoCodes, offset: 0, index: 3)
-                        columns.dispatchThreadgroups(MTLSize(width: F.width / 4 / 64, height: batchPhoto.count, depth: 1),
+                    if hasPhotoCompute, let photoPipeline, let photoCodes, let photoWork = chromaWork {
+                        let stride = MemoryLayout<PhotoCommand>.stride
+                        batchPhoto.map { photoCommands[$0] }.withUnsafeBytes {
+                            memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
+                        }
+                        enc.setComputePipelineState(photoPipeline.unpack0)
+                        enc.setBuffer(slot.payload, offset: 0, index: 0)
+                        enc.setBuffer(photoWork, offset: 0, index: 1)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                        enc.dispatchThreadgroups(MTLSize(width: RetinaPhoto.blocksPerPiece, height: batchPhoto.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        enc.setComputePipelineState(photoPipeline.row0)
+                        enc.setBuffer(photoWork, offset: 0, index: 0)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 1)
+                        enc.dispatchThreadgroups(MTLSize(width: 1, height: batchPhoto.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        if onePassPhoto {
+                            enc.setComputePipelineState(photoPipeline.strip)
+                            enc.setBuffer(slot.payload, offset: 0, index: 0)
+                            enc.setBuffer(dst, offset: 0, index: 1)
+                            enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                            enc.setBuffer(photoCodes, offset: 0, index: 3)
+                            enc.setBuffer(photoWork, offset: 0, index: 4)
+                            enc.dispatchThreadgroups(MTLSize(width: F.width / 32 / 32, height: batchPhoto.count, depth: 1),
+                                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                        } else {
+                            enc.setComputePipelineState(photoPipeline.rows)
+                            enc.setBuffer(slot.payload, offset: 0, index: 0)
+                            enc.setBuffer(dst, offset: 0, index: 1)
+                            enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                            // Rows 2 to 63 of every strip, 32 columns a thread.
+                            enc.dispatchThreadgroups(MTLSize(width: F.width / 32 / 32, height: (F.rows - 2) / 2, depth: batchPhoto.count),
+                                                     threadsPerThreadgroup: MTLSize(width: 32, height: 2, depth: 1))
+                            enc.setComputePipelineState(photoPipeline.columns)
+                            enc.setBuffer(photoWork, offset: 0, index: 0)
+                            enc.setBuffer(dst, offset: 0, index: 1)
+                            enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                            enc.setBuffer(photoCodes, offset: 0, index: 3)
+                            enc.dispatchThreadgroups(MTLSize(width: F.width / 4 / 64, height: batchPhoto.count, depth: 1),
                                                      threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-                        columns.endEncoding()
+                        }
+                        commandOffset += (batchPhoto.count * stride + 255) / 256 * 256
                     }
-                    commandOffset += (batchPhoto.count * stride + 255) / 256 * 256
+                    if hasChroma422, let chromaPipeline, let chromaWork {
+                        let stride = MemoryLayout<ChromaCommand>.stride
+                        let cmds = batchChroma422.map { chroma422Commands[$0] }
+                        let maxBlocks = Int(cmds.reduce(UInt32(0)) { max($0, $1.blockCount) })
+                        let hasFull = cmds.contains { ($0.mode & UInt32(RetinaChroma.tileMaskedBit)) == 0 }
+                        _ = cmds.withUnsafeBytes {
+                            memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
+                        }
+                        enc.setComputePipelineState(chromaPipeline.unpack)
+                        enc.setBuffer(slot.payload, offset: 0, index: 0)
+                        enc.setBuffer(chromaWork, offset: 0, index: 1)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                        enc.dispatchThreadgroups(MTLSize(width: maxBlocks, height: cmds.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        if hasFull {
+                            enc.setComputePipelineState(chromaPipeline.row0)
+                            enc.setBuffer(chromaWork, offset: 0, index: 0)
+                            enc.setBuffer(slot.commands, offset: commandOffset, index: 1)
+                            enc.dispatchThreadgroups(MTLSize(width: 1, height: cmds.count, depth: 1),
+                                                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        }
+                        enc.setComputePipelineState(chromaPipeline.c422)
+                        enc.setBuffer(chromaWork, offset: 0, index: 0)
+                        enc.setBuffer(prior, offset: 0, index: 1)
+                        enc.setBuffer(dst, offset: 0, index: 2)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: 40, height: cmds.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        commandOffset += (cmds.count * stride + 255) / 256 * 256
+                    }
+                    if hasChroma420, let chromaPipeline, let chromaWork {
+                        let stride = MemoryLayout<ChromaCommand>.stride
+                        let cmds = batchChroma420.map { chroma420Commands[$0] }
+                        let maxBlocks = Int(cmds.reduce(UInt32(0)) { max($0, $1.blockCount) })
+                        let hasFull = cmds.contains { ($0.mode & UInt32(RetinaChroma.tileMaskedBit)) == 0 }
+                        _ = cmds.withUnsafeBytes {
+                            memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
+                        }
+                        enc.setComputePipelineState(chromaPipeline.unpack)
+                        enc.setBuffer(slot.payload, offset: 0, index: 0)
+                        enc.setBuffer(chromaWork, offset: 0, index: 1)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                        enc.dispatchThreadgroups(MTLSize(width: maxBlocks, height: cmds.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        if hasFull {
+                            enc.setComputePipelineState(chromaPipeline.row0)
+                            enc.setBuffer(chromaWork, offset: 0, index: 0)
+                            enc.setBuffer(slot.commands, offset: commandOffset, index: 1)
+                            enc.dispatchThreadgroups(MTLSize(width: 2, height: cmds.count, depth: 1),
+                                                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        }
+                        enc.setComputePipelineState(chromaPipeline.c420)
+                        enc.setBuffer(chromaWork, offset: 0, index: 0)
+                        enc.setBuffer(prior, offset: 0, index: 1)
+                        enc.setBuffer(dst, offset: 0, index: 2)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: 20, height: cmds.count, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        commandOffset += (cmds.count * stride + 255) / 256 * 256
+                    }
+                    enc.endEncoding()
                 }
                 let final = batch == batches - 1
                 if final, let probe = probes?[target] {

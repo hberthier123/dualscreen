@@ -3,6 +3,7 @@ import Compression
 import CoreGraphics
 import CoreVideo
 import Foundation
+import Metal
 
 /// SDR Display P3, packed little-endian RGB10. Each bit denotes 64 complete scanlines.
 public struct RetinaFrame: Sendable {
@@ -11,6 +12,9 @@ public struct RetinaFrame: Sendable {
     public static let fullMask = (UInt64(1) << count) - 1
     public let number: UInt64, mask: UInt64
     public let strips: [Data]
+    static let headerBytes = 20
+    fileprivate(set) var packedWire: DispatchData?
+
 
     public init(number: UInt64, mask: UInt64, strips: [Data]) throws {
         guard mask != 0, mask & ~Self.fullMask == 0, mask.nonzeroBitCount == strips.count,
@@ -137,15 +141,16 @@ public enum RetinaPhoto {
     public static let lutWords = Int(RETINA_PHOTO_LUT)
     private static let direct = ProcessInfo.processInfo.environment["PHOTO_DIRECT"] != nil
 
-    /// The form a GPU kernel finishes (`RetinaGPUDecoder`, kernel `retina_photo`), in 32-bit words: rows 0 and 1 of
-    /// the strip finished (rank words for layout 3) at 0, two words per 2048-pixel block (word index of its first
-    /// plane, mask of its planes present) at `regionTable`, the table of codes at `regionLUT`, and from
-    /// `regionPlanes` the bit planes that are not absent of the blocks of rows 2 to 63. The CPU's share is then
-    /// the plane coder alone, a third of the full decode.
+    /// The form a GPU kernel finishes (`RetinaGPUDecoder`, kernels `retina_photo_*`), in 32-bit words:
+    /// two words per 2048-pixel block (word index of its first plane, mask of its planes present) at `regionTable`,
+    /// the table of codes at `regionLUT`, and from `regionPlanes` the bit planes that are not absent for ALL blocks
+    /// (including piece 0 / rows 0-1, which unpack and prefix-sum on the GPU in private VRAM so the CPU never runs
+    /// bit-untranspose or reads back write-combined staging memory).
     static let blocksPerPiece = chunkWords / Int(RETINA_PHOTO_BLOCK)
-    public static let regionTable = chunkWords, regionLUT = regionTable + 2 * count * blocksPerPiece
+    public static let regionTable = 0
+    public static let regionLUT = regionTable + 2 * count * blocksPerPiece
     public static let regionPlanes = regionLUT + Int(RETINA_PHOTO_LUT)
-    public static let regionBytes = (regionPlanes + (count - 1) * chunkWords) * 4
+    public static let regionBytes = (regionPlanes + count * chunkWords) * 4
 
     /// A photo record into that form at `region` (`regionBytes` of room, 32-byte aligned, write-only memory is
     /// fine). Returns the bytes used, or nil for an invalid record.
@@ -154,7 +159,6 @@ public enum RetinaPhoto {
         else { return nil }
         let input = record.baseAddress!, layout = Int32(record[1]), base = layout & 15, green = layout & 0x30
         guard layout < 64, base <= 3, base != 0 || green == 0 else { return nil }
-        let codec = base == 3 ? 1 | green : layout
         let words = region.assumingMemoryBound(to: UInt32.self)
         var at = headerBytes
         if base == 3 {
@@ -167,19 +171,10 @@ public enum RetinaPhoto {
         for c in 0..<count {
             let n = Int(UInt32(littleEndian: record.loadUnaligned(fromByteOffset: 4 + 4 * c, as: UInt32.self)))
             guard (1...chunkBytes).contains(n), at + n <= record.count else { return nil }
-            if c == 0 {
-                // Rows 0 and 1 on the CPU: row 0 predicts from the left, a chain the kernel's threads cannot share.
-                let status = n == chunkBytes
-                    ? retina_photo_inverse(input + at, region, RetinaFrame.width, 0, chunkWords, codec, nil)
-                    : retina_photo_decode(input + at, n, region, RetinaFrame.width, 0, chunkWords, codec, nil)
-                guard status == 0 else { return nil }
-                for i in 0..<(2 * blocksPerPiece) { words[regionTable + i] = 0 }
-            } else {
-                let written = retina_photo_planes(input + at, n, chunkWords, n == chunkBytes ? 0 : 1, words + used,
-                                                  UInt32(used), words + regionTable + 2 * blocksPerPiece * c)
-                guard written >= 0 else { return nil }
-                used += written
-            }
+            let written = retina_photo_planes(input + at, n, chunkWords, n == chunkBytes ? 0 : 1, words + used,
+                                              UInt32(used), words + regionTable + 2 * blocksPerPiece * c)
+            guard written >= 0 else { return nil }
+            used += written
             at += n
         }
         return at == record.count ? used * 4 : nil
@@ -418,6 +413,9 @@ final class HostStripCache {
     /// Per-strip cap, so a ticking clock or a spinner evicts its own old states instead of whole cached desktops.
     let maxPerStrip: Int
     private let storage: UnsafeMutableRawPointer
+    var rawStorage: UnsafeMutableRawPointer { storage }
+    var storageBytes: Int { count * F.stripBytes }
+    private(set) var version: UInt64 = 0
     private(set) var fingerprints: [UInt64]
     private(set) var valid: [Bool]
     private var lru: [UInt64]
@@ -468,6 +466,7 @@ final class HostStripCache {
         valid[slot] = true
         lru[slot] = clock
         origin[slot] = originStrip
+        version &+= 1
     }
 }
 
@@ -486,8 +485,45 @@ final class HostStripCache {
     return Data(bytesNoCopy: copy, count: count, deallocator: .free)
 }
 
+/// Reusable frame-level slab pool for GPU-compacted strips so 45 strips per frame share one pre-mapped buffer
+/// instead of triggering 45 x 60 = 2,700 large malloc/munmap syscalls per second on full-screen 5K video.
+private final class GPUStripArena: @unchecked Sendable {
+    final class Slab {
+        let buffer: MTLBuffer
+        var capacity: Int { buffer.length }
+        var base: UnsafeMutableRawPointer { buffer.contents() }
+        init?(capacity: Int, device: MTLDevice) {
+            guard let buffer = device.makeBuffer(length: capacity, options: .storageModeShared) else { return nil }
+            self.buffer = buffer
+        }
+    }
+    final class Lease {
+        let slab: Slab
+        let pool: GPUStripArena
+        init(_ slab: Slab, _ pool: GPUStripArena) { self.slab = slab; self.pool = pool }
+        deinit { pool.give(slab) }
+    }
+    private let lock = NSLock()
+    private var available = [Slab]()
+    func take(minCapacity: Int, device: MTLDevice) -> Lease? {
+        lock.lock()
+        let idx = available.firstIndex { $0.capacity >= minCapacity }
+        let existing = idx.map { available.remove(at: $0) }
+        lock.unlock()
+        if let existing { return Lease(existing, self) }
+        let cap = max(minCapacity, 16 << 20)
+        guard let fresh = Slab(capacity: (cap + 16383) & ~16383, device: device) else { return nil }
+        return Lease(fresh, self)
+    }
+    private func give(_ slab: Slab) {
+        lock.lock()
+        if available.count < 3 { available.append(slab) }
+        lock.unlock()
+    }
+}
+
 /// Hands out indices 0, 1, 2, ... to concurrent workers.
-private final class StripClaim: @unchecked Sendable {
+final class StripClaim: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
     func next(below limit: Int) -> Int? {
@@ -496,6 +532,67 @@ private final class StripClaim: @unchecked Sendable {
         guard value < limit else { return nil }
         value += 1
         return value - 1
+    }
+    /// Whether anything below `limit` is still unclaimed.
+    func hasLeft(below limit: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value < limit
+    }
+}
+
+/// How many threads a pass of the encoder gets (internal for its tests). Most of what the encoder does to a scrolled or lightly changed frame
+/// is comparing and copying memory, and a thread per core does not finish that sooner: every core waits for the
+/// same memory. A scrolling page took 1.7 ms on twelve threads and 13 ms of processor time, 2.1 ms on three and 7.
+/// Pictures (video) are arithmetic and do divide. So a pass starts with as many threads as the last frame's thread
+/// time per item says this one needs to finish in `target` ms, and a pass that is not done after `patience` ms (the
+/// content just became heavier) gets every thread for the rest. Items are claimed one at a time, so which thread
+/// does which, and how many there are, never changes what is produced.
+final class RetinaPace {
+    private let target: Double, patience: Double
+    /// Thread milliseconds per item on the last pass (before any: a guess that gives the first pass every thread).
+    private var cost = 4.0
+    private(set) var last: (planned: Int, used: Int) = (0, 0)
+    private(set) var lastThreadMs: Double = 0
+    /// `target` 0: every pass on all its threads, as until 0.6.0.
+    init(target: Double, patience: Double) {
+        self.target = target.isFinite ? min(max(target, 0), 1000) : 0
+        self.patience = patience.isFinite ? min(max(patience, 0), 1000) : 0
+    }
+    /// `interval`: the burst this pass belongs to (`retina_interval_begin`); every thread joins it while it works.
+    func run(items: Int, limit: Int, interval: UnsafeMutableRawPointer? = nil, _ body: (_ worker: Int, _ item: Int) -> Void) {
+        guard items > 0 else { lastThreadMs = 0; return }
+        let limit = max(1, min(limit, items))
+        let wanted = target > 0 ? (cost * Double(items) / target).rounded(.up) : Double(limit)
+        let planned = wanted >= Double(limit) ? limit : max(1, Int(wanted))
+        let claim = StripClaim()
+        let start = DispatchTime.now().uptimeNanoseconds, deadline = UInt64(patience * 1e6)
+        var busy = [UInt64](repeating: 0, count: limit)
+        busy.withUnsafeMutableBufferPointer { busy in
+            func work(_ worker: Int, impatient: Bool) {
+                var token = retina_interval_token()
+                let joined = interval != nil && retina_interval_join(interval, &token) == 0
+                // A thread still joined when it goes back to its pool ends the process: leave on every way out.
+                defer { if joined { retina_interval_leave(interval, &token) } }
+                let began = DispatchTime.now().uptimeNanoseconds
+                while !(impatient && DispatchTime.now().uptimeNanoseconds - start > deadline),
+                      let item = claim.next(below: items) { body(worker, item) }
+                busy[worker] += DispatchTime.now().uptimeNanoseconds - began
+            }
+            if planned <= 1 { work(0, impatient: limit > 1) }
+            else { DispatchQueue.concurrentPerform(iterations: planned) { work($0, impatient: planned < limit) } }
+            if planned < limit, claim.hasLeft(below: items) {
+                DispatchQueue.concurrentPerform(iterations: limit) { work($0, impatient: false) }
+                last = (planned, limit)
+            } else {
+                last = (planned, planned)
+            }
+        }
+        // Quick to rise, slower to fall.
+        let totalMs = Double(busy.reduce(0, +)) / 1e6
+        lastThreadMs = totalMs
+        let spent = totalMs / Double(items)
+        cost = spent > cost ? spent : (cost + spent) / 2
     }
 }
 
@@ -549,7 +646,9 @@ public final class RetinaEncoder {
     private let motionCopies: Bool
     private var refs: [UnsafeMutableRawPointer] = []
     private var current = 0, hasPrev = false
-    /// GPU change scan (`retina.gpuDiff`, default on; NO_GPUDIFF=1 in benches), chosen per frame by `gpuPolicy`.
+    /// GPU change scan (`retina.gpuDiff`; NO_GPUDIFF=1 in benches), chosen per frame by `gpuPolicy`. On by default
+    /// only without the work interval: inside one the processor compares a whole frame in about a millisecond, where
+    /// the GPU's answer takes five to come back (and the wait was most of the encode time of a light frame).
     /// Read when the encoder is made: a new session picks up a changed setting, the host need not restart.
     private let gpuDiffEnabled: Bool
     /// The GPU scans a frame only when the frame before it changed at most this many of the 45 strips
@@ -563,6 +662,9 @@ public final class RetinaEncoder {
     private let gpuScanMaxStrips: Int
     /// Strips that changed in the frame before this one (0 when it brought nothing new).
     private var recentChanged = 0
+    /// The scroll vectors of the last frames, newest first: guesses that let the motion search of the next frame
+    /// drop its other candidates early (`RetinaMotion.estimate`). They change its cost, never its result.
+    private var recentScrolls = [(x: Int, y: Int)]()
     private var gpuDiffStorage: RetinaGPUDiff?, gpuDiffTried = false
     private var gpuDiff: RetinaGPUDiff? {
         if !gpuDiffTried {
@@ -572,21 +674,90 @@ public final class RetinaEncoder {
         return gpuDiffStorage
     }
     private var gpuPolicy = RetinaGPUDiffPolicy()
+    private enum GPUEncodeMode: String { case adaptive, always, off }
+    /// Full Metal GPU encoder mode on Apple Silicon (`retina.gpuEncodeMode` / `RETINA_GPU_MODE`: `adaptive` default,
+    /// `always`, or `off`). `NO_GPUENC=1` or `retina.gpuEncode = NO` forces `off`.
+    /// In `adaptive` mode, light desktop/typing/scrolling and post-idle wake frames run on the CPU work-interval path
+    /// (~1.1–2.5 ms, avoiding the 4.5–8 ms warm GPU floor and 25–36 ms GPU power-rail wake spikes), while video,
+    /// photo, windowed tile-masked chroma, and high-CPU-duty frames automatically run on the Metal GPU encoder.
+    private let gpuEncodeMode: GPUEncodeMode
+    private let gpuEncodeEnabled: Bool
+    private var gpuModeActive = true
+    private var gpuLightStreak = 0
+    private var gpuPromotedForDuty = false
+    private var cpuHighDutyStreak = 0
+    private var rawPrevStale = false
+    private var lastGPUEncodeAt: Double = -1
+    private var lastCPUEncodeAt: Double = -1
+    private var cpuDutyEMA: Double = 0
+    private var cpuMsEMA: Double?
+    private var gpuEncoderStorage: RetinaGPUEncoder?, gpuEncoderTried = false
+    private var gpuEncoder: RetinaGPUEncoder? {
+        if !gpuEncoderTried {
+            gpuEncoderTried = true
+            gpuEncoderStorage = gpuEncodeEnabled ? RetinaGPUEncoder() : nil
+        }
+        return gpuEncoderStorage
+    }
+    private var gpuEncodePolicy = RetinaGPUEncodePolicy()
+    private let gpuStripArena = GPUStripArena()
     private var gpuFrames = 0, gpuFormat: OSType = 0
     /// Set when a spot check found the GPU scan disagreeing with a synced CPU read; the GPU path stays off after that.
     public private(set) var gpuDiffFailure: String?
     /// Last frame: whether the GPU scanned it, and the scan (lock or GPU pass + pass 1) time in ms.
     public private(set) var lastScan: (gpu: Bool, ms: Double) = (false, 0)
-    public var scanSummary: String { gpuDiffFailure.map { "GPU scan off: \($0)" } ?? gpuPolicy.summary }
+    /// Whether the last encoded/scanned frame ran on the full Metal GPU encoder.
+    public private(set) var lastEncodedOnGPU = false
+    /// Strips sent as Tag 9 `RetinaChroma` (4:2:2 or 4:2:0) in the last encoded frame.
+    public private(set) var lastChromaStrips = 0
+    /// "Hybrid(CPU|GPU) gpu X cpu Y ms" or legacy mode string for host diagnostics.
+    public var scanSummary: String {
+        if let gpuDiffFailure { return "GPU off: \(gpuDiffFailure)" }
+        if gpuEncodeMode == .adaptive, gpuEncoderStorage != nil {
+            let active = gpuEncodePolicy.usingGPU ? (gpuModeActive ? "GPU" : "CPU") : "CPU-fallback"
+            return String(format: "Hybrid(%@) gpu %.1f cpu %.1f ms", active, gpuEncodePolicy.gpuMs ?? -1, cpuMsEMA ?? -1)
+        }
+        if gpuEncodeEnabled, gpuEncoderStorage != nil { return gpuEncodePolicy.summary }
+        return gpuDiffEnabled ? gpuPolicy.summary : String(format: "CPU gpu -1.0 cpu %.1f ms", cpuMsEMA ?? gpuPolicy.cpuMs ?? -1)
+    }
     /// Strips that changed in the last encoded frame; the first frame sets every strip, so the never-written second
     /// buffer is filled completely by the carry of frame 1.
     private var lastMask: UInt64 = 0
+    /// Whether the viewer announced `RetinaTicket.chroma` (Tag 9 YCoCg 4:2:2 / 4:2:0).
+    private let chromaEnabled: Bool
+    private let predict420: Bool
+    private let chromaTiles: Bool
+    private let qualityLock = NSLock()
+    private var requestedQualityMode: RetinaQualityMode
+    private var appliedQualityMode: RetinaQualityMode
+    /// Strips in `refs[current]` that currently hold Tag 9 chroma reconstructions (vs raw pixels in `rawPrev`).
+    private var prevChromaMask: UInt64 = 0
+    /// Strips forced to re-encode on the next frame (e.g. after switching live to a sharper quality mode).
+    private var pendingRefreshMask: UInt64 = 0
+    /// Raw copy of frame n-1, lazily allocated only once Tag 9 chroma is used, so unchanged detection compares raw
+    /// against raw (zero infinite retransmit on paused video) while `refs` stays bit-exact with the viewer (zero drift).
+    private var rawPrev: UnsafeMutableRawPointer?
+    /// Active quality mode (live-switchable via `setQualityMode`).
+    public var qualityMode: RetinaQualityMode {
+        qualityLock.lock()
+        defer { qualityLock.unlock() }
+        return requestedQualityMode
+    }
+    /// Switch quality/chroma mode live without tearing down the channel or virtual display.
+    public func setQualityMode(_ mode: RetinaQualityMode) {
+        qualityLock.lock()
+        requestedQualityMode = mode
+        qualityLock.unlock()
+    }
     private final class Scratch {
         var residual = Data(count: F.stripBytes)
         var output = Data(count: F.stripBytes)
         /// Compression scratch for LZ4 raw chunks (without it every call allocates its own).
         let lz4 = UnsafeMutableRawPointer.allocate(
             byteCount: max(1, compression_encode_scratch_buffer_size(COMPRESSION_LZ4_RAW)), alignment: 64)
+        /// Compression scratch for framed LZ4 (motion dirty tiles & strip fallback; eliminates 64 KB malloc/free per strip).
+        let lz4Frame = UnsafeMutableRawPointer.allocate(
+            byteCount: max(1, compression_encode_scratch_buffer_size(COMPRESSION_LZ4)), alignment: 64)
         /// Rank words of the strip being encoded and its table of codes (photo layout 3); allocated on first use.
         private(set) var ranks: UnsafeMutableRawPointer?
         let table = UnsafeMutablePointer<UInt8>.allocate(capacity: RetinaPhoto.tableBytes)
@@ -597,6 +768,7 @@ public final class RetinaEncoder {
         }
         deinit {
             lz4.deallocate()
+            lz4Frame.deallocate()
             ranks?.deallocate()
             table.deallocate()
         }
@@ -610,6 +782,47 @@ public final class RetinaEncoder {
         let n = env > 0 ? env : pref
         return n > 0 ? min(max(n, 1), 16) : max(4, ProcessInfo.processInfo.activeProcessorCount - 2)
     }()
+    /// Thread pacing of the two passes (`RetinaPace`): pass 2 aims at `retina.passTargetMs` (2 ms; RETINA_PASS_TARGET in
+    /// benches; 0 = every frame on all threads, as until 0.6.0). Pass 1 only compares, samples and votes: memory work,
+    /// where each thread added costs more than it saves. It aims at 2.5 ms (RETINA_SCAN_TARGET), which a frame where
+    /// little changed meets on one thread: against 0.8 ms that is half the processor time of such a frame, for
+    /// 0.4 ms, and a tenth less on a scrolling page for 0.7 ms. After a frame that went out mostly as pictures
+    /// (video: `lastWasPictures`) it aims at 0.5 ms instead: there the threads cost the same in total (pass 2 is
+    /// two hundred times that work), and at 2.5 ms a full-screen video frame left 1.7 ms later.
+    private static let passTarget: Double = ProcessInfo.processInfo.environment["RETINA_PASS_TARGET"].flatMap(Double.init)
+        ?? (UserDefaults.standard.object(forKey: "retina.passTargetMs") as? Double ?? 2.0)
+    /// Non-picture pass-1 scan worker cap (`RETINA_SCAN_WORKERS`, default 2): 59 MB IOSurface memcmp saturates
+    /// memory bandwidth at 2 P-cores (~1.1 ms, ~14% CPU at 60 Hz); more threads add CPU without reducing wall time.
+    private static let scanWorkerLimit: Int = {
+        let env = Int(ProcessInfo.processInfo.environment["RETINA_SCAN_WORKERS"] ?? "") ?? 0
+        let pref = UserDefaults.standard.integer(forKey: "retina.scanWorkers")
+        let n = env > 0 ? env : pref
+        return min(workerLimit, n > 0 ? min(max(n, 1), 16) : 2)
+    }()
+    private static let scanTarget: Double = ProcessInfo.processInfo.environment["RETINA_SCAN_TARGET"].flatMap(Double.init)
+        ?? (RetinaEncoder.passTarget > 0 ? 1.3 : 0)
+    private let scanPace = RetinaPace(target: RetinaEncoder.scanTarget, patience: RetinaEncoder.scanTarget + 0.7)
+    /// More than 8 strips of the last frame were encoded as pictures. Not `photoMode`: that also holds for a desktop
+    /// picture that was sent once and has not changed since.
+    private var lastWasPictures = false
+    private let busyScanPace = RetinaPace(target: min(RetinaEncoder.scanTarget, 0.5), patience: min(RetinaEncoder.scanTarget, 0.5) + 0.7)
+    private let encodePace = RetinaPace(target: RetinaEncoder.passTarget, patience: RetinaEncoder.passTarget + 1.5)
+    /// The frame's work declared to macOS as a burst with a deadline (`retina_interval_create`), so the cores run it
+    /// at full speed instead of the speed a mostly idle thread gets. `retina.workInterval` NO (RETINA_NO_INTERVAL
+    /// in benches) turns it off; the deadline is `retina.workDeadlineMs` (RETINA_DEADLINE, 4 ms).
+    private let interval: UnsafeMutableRawPointer? = {
+        guard ProcessInfo.processInfo.environment["RETINA_NO_INTERVAL"] == nil,
+              UserDefaults.standard.object(forKey: "retina.workInterval") as? Bool ?? true else { return nil }
+        return retina_interval_create("net.dualscreen.retina.encode")
+    }()
+    private static let intervalDeadline: UInt64 = {
+        let ms = ProcessInfo.processInfo.environment["RETINA_DEADLINE"].flatMap(Double.init)
+            ?? (UserDefaults.standard.object(forKey: "retina.workDeadlineMs") as? Double ?? 4)
+        return UInt64(max(0.5, min(16, ms)) * 1e6)
+    }()
+    public var usesWorkInterval: Bool { interval != nil }
+    /// Threads the last frame's pass 1 and pass 2 started with and ended with, for logs and benches.
+    public var lastWorkers: (scan: (planned: Int, used: Int), encode: (planned: Int, used: Int)) { (scanPace.last, encodePace.last) }
     private let cache: HostStripCache?
     private let stashMinAge: Double
     /// Fingerprint of each strip of the previous frame, and when it last changed (seconds).
@@ -635,24 +848,44 @@ public final class RetinaEncoder {
     private static let photoSearchAll = ProcessInfo.processInfo.environment["PHOTO_SEARCH_ALL"] != nil
     /// `photo`: the viewer announced `retina.photo-filter.v3`; `depth8` picks the BGRA8 field layout for them.
     /// `photoRank`: the viewer asked for rank words (`retina.photo-rank.v1`), used wherever a strip allows them.
+    /// `chroma`: the viewer announced `retina.chroma.v1` (Tag 9 YCoCg 4:2:2 / 4:2:0); `qualityMode` picks lossless vs
+    /// Smart Sharp Text + 4:2:2/4:2:0 vs 4:2:2/4:2:0 (default `.lossless444` so direct API callers stay bit-exact).
     public init(motionCopies: Bool = false, stripCacheSlots: Int = 0, stashMinAge: Double = 0.25, gpuChunks: Bool = false,
-                photo: Bool = false, photoRank: Bool = false, depth8: Bool = false) {
+                photo: Bool = false, photoRank: Bool = false, depth8: Bool = false,
+                chroma: Bool = false, predict420: Bool = false, chromaTiles: Bool = false,
+                qualityMode: RetinaQualityMode = .lossless444) {
         self.motionCopies = motionCopies
         self.gpuChunks = gpuChunks
         // 10-bit sessions use layout 2: the virtual display is 8-bit, so its 10-bit codes sit about 4 apart.
         let layout10 = Int32(ProcessInfo.processInfo.environment["PHOTO_LAYOUT"] ?? "") ?? (photoRank ? 3 : 2)
         photoLayout = photo && ProcessInfo.processInfo.environment["NO_PHOTO"] == nil ? (depth8 ? 1 : layout10) : nil
+        self.chromaEnabled = chroma && ProcessInfo.processInfo.environment["NO_CHROMA"] == nil
+        self.predict420 = predict420
+        self.chromaTiles = chromaTiles && ProcessInfo.processInfo.environment["NO_CHROMA_TILES"] == nil
+        self.requestedQualityMode = qualityMode
+        self.appliedQualityMode = qualityMode
         cache = stripCacheSlots > 0 ? HostStripCache(slots: stripCacheSlots) : nil
         self.stashMinAge = stashMinAge
         let environment = ProcessInfo.processInfo.environment
+        let legacyDisabled = environment["NO_GPUENC"] != nil
+            || (UserDefaults.standard.object(forKey: "retina.gpuEncode") as? Bool == false)
+        let rawMode = (environment["RETINA_GPU_MODE"]
+            ?? UserDefaults.standard.string(forKey: "retina.gpuEncodeMode")
+            ?? "adaptive").lowercased()
+        let parsedMode: GPUEncodeMode = legacyDisabled ? .off : (GPUEncodeMode(rawValue: rawMode) ?? .adaptive)
+        gpuEncodeMode = parsedMode
+        gpuEncodeEnabled = parsedMode != .off
         gpuDiffEnabled = environment["NO_GPUDIFF"] == nil
-            && (UserDefaults.standard.object(forKey: "retina.gpuDiff") as? Bool ?? true)
+            && (UserDefaults.standard.object(forKey: "retina.gpuDiff") as? Bool ?? (interval == nil || environment["GPU_SCAN_MAX"] != nil))
         let limit = Int(environment["GPU_SCAN_MAX"] ?? "")
             ?? (UserDefaults.standard.object(forKey: "retina.gpuScanMaxStrips") as? Int ?? 8)
         gpuScanMaxStrips = min(max(limit, 0), RetinaFrame.count)
     }
     deinit {
+        gpuEncoderStorage = nil  // its MTLBuffers wrap `refs` and `rawPrev` without copying: release before freeing
         gpuDiffStorage = nil  // its MTLBuffers wrap `refs` without copying: release them before the memory goes
+        retina_interval_destroy(interval)
+        if let rawPrev { free(rawPrev) }
         refs.forEach { free($0) }
     }
 
@@ -673,7 +906,6 @@ public final class RetinaEncoder {
         guard CVPixelBufferGetWidth(pixel) == F.width, CVPixelBufferGetHeight(pixel) == F.height,
             F.isRetinaFormat(CVPixelBufferGetPixelFormatType(pixel))
         else { throw VideoError.invalidFrame }
-        let scanStart = DispatchTime.now().uptimeNanoseconds
         if refs.isEmpty {
             var a: UnsafeMutableRawPointer?, b: UnsafeMutableRawPointer?
             guard posix_memalign(&a, 16384, F.stripBytes * F.count) == 0, let a else { throw VideoError.invalidFrame }
@@ -684,14 +916,74 @@ public final class RetinaEncoder {
             refs = [a, b]
         }
         let prev = refs[current], next = refs[current ^ 1]
+        let depth8 = CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA
+
+        // Check for a live quality-mode change; upgrading sharpness refreshes any strips currently shown in chroma.
+        let mode = qualityMode
+        if mode != appliedQualityMode {
+            let restoreChroma = appliedQualityMode == .smart420LowBandwidth
+            if prevChromaMask != 0,
+               restoreChroma || mode.sharpnessRank > appliedQualityMode.sharpnessRank || mode.is420 != appliedQualityMode.is420 {
+                pendingRefreshMask |= prevChromaMask
+            }
+            appliedQualityMode = mode
+        }
+        let activeChroma = chromaEnabled && mode.usesChroma
+        if activeChroma, rawPrev == nil {
+            var r: UnsafeMutableRawPointer?
+            if posix_memalign(&r, 16384, F.stripBytes * F.count) == 0, let r {
+                if hasPrev { memcpy(r, prev, F.stripBytes * F.count) }
+                rawPrev = r
+            }
+        }
+        let diffSource: UnsafeMutableRawPointer = (rawPrev != nil && prevChromaMask != 0) ? rawPrev! : prev
+
+        // Full Metal GPU encoder path (Apple Silicon unified memory): runs outside `os_workgroup` so waiting on
+        // GPU command buffers does not spin CPU P-cores at max frequency.
+        // In `adaptive` mode, cold post-idle wake frames (>120 ms since last GPU run) demote to the CPU path (~1.2 ms
+        // instead of 25–36 ms GPU power-rail wake), while frame 0, multi-strip quality refreshes, and active
+        // video/photo/windowed-chroma streams run on the GPU.
+        var wantGPU = false
+        if gpuEncodeEnabled, gpuDiffFailure == nil, gpuEncodePolicy.useGPU() {
+            if gpuEncodeMode == .always {
+                wantGPU = true
+            } else if !self.hasPrev || pendingRefreshMask.nonzeroBitCount >= 4 {
+                wantGPU = true
+            } else if gpuModeActive && lastGPUEncodeAt >= 0 && now - lastGPUEncodeAt > 0.12 {
+                gpuModeActive = false
+                gpuLightStreak = 0
+                gpuPromotedForDuty = false
+                wantGPU = false
+            } else {
+                wantGPU = gpuModeActive
+            }
+        }
+        if wantGPU, let gpuEnc = gpuEncoder {
+            if rawPrevStale, let rawPrev {
+                if self.hasPrev { memcpy(rawPrev, prev, F.stripBytes * F.count) }
+                rawPrevStale = false
+            }
+            if let outcome = try encodeOnGPU(
+                pixel: pixel, now: now, prev: prev, next: next, diffSource: diffSource,
+                depth8: depth8, mode: mode, activeChroma: activeChroma, gpuEnc: gpuEnc
+            ) {
+                return outcome.frame
+            }
+        }
+        lastEncodedOnGPU = false
+        let cpuEncodeStart = DispatchTime.now().uptimeNanoseconds
+        var burst = retina_interval_token()
+        let inBurst = interval != nil && retina_interval_begin(interval, Self.intervalDeadline, &burst) == 0
+        defer { if inBurst { retina_interval_end(interval, &burst) } }
+        let scanStart = DispatchTime.now().uptimeNanoseconds
         // GPU scan: flags the changed strips without the CPU reading unchanged ones; the lock that follows no longer
         // waits (the GPU read already waited for WindowServer). The references are only ever written by the CPU.
         var gpuMask: [Bool]?, gpuTried = false
         // Only a frame that follows a small change is the policy's to place (see `gpuScanMaxStrips`).
-        let policyFrame = hasPrev && gpuDiffFailure == nil && recentChanged <= gpuScanMaxStrips
+        let policyFrame = hasPrev && gpuDiffFailure == nil && recentChanged <= gpuScanMaxStrips && pendingRefreshMask == 0
         if policyFrame, let gpu = gpuDiff, gpuPolicy.useGPU() {
             gpuTried = true
-            gpuMask = gpu.run(pixel, prev: prev)
+            gpuMask = gpu.run(pixel, prev: diffSource)
         }
         guard CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else { throw VideoError.invalidFrame }
         defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
@@ -707,7 +999,7 @@ public final class RetinaEncoder {
             if gpuFrames == 1 || format != gpuFormat || gpuFrames % 300 == 0 {
                 gpuFormat = format
                 let c0 = DispatchTime.now().uptimeNanoseconds
-                if let reason = spotCheck(base, prev: prev, mask: mask) {
+                if let reason = spotCheck(base, prev: diffSource, mask: mask) {
                     gpuDiffFailure = reason
                     gpuDiffStorage = nil
                     gpuMask = nil  // this frame is scanned on the CPU below
@@ -729,27 +1021,34 @@ public final class RetinaEncoder {
         var newFP = [UInt64](repeating: 0, count: F.count)
         var reuseSlot = [Int](repeating: -1, count: F.count)
         var inPlace = [Bool](repeating: false, count: F.count)
-        let depth8 = CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA
         let cache = self.cache
         let photoBefore = wasPhoto
         let photoMode = !Self.photoSearchAll && photoBefore.reduce(0) { $0 + ($1 ? 1 : 0) } >= Self.photoModeStrips
+        let guesses = recentScrolls, hasPrev = self.hasPrev
+        let forceMask = pendingRefreshMask
+        // The strips pass 1 has to look at: with the GPU's flags only the changed ones, and a single one runs here
+        // instead of waking a thread per core for a blinking cursor.
+        let scanned = hasPrev ? (gpuMask.map { mask in (0..<F.count).filter { mask[$0] } } ?? Array(0..<F.count)) : Array(0..<F.count)
         if hasPrev || cache != nil {
             flags.withUnsafeMutableBufferPointer { flag in
                 votes.withUnsafeMutableBufferPointer { vote in
                     newFP.withUnsafeMutableBufferPointer { fpOut in
                         reuseSlot.withUnsafeMutableBufferPointer { reuseOut in
                           inPlace.withUnsafeMutableBufferPointer { placeOut in
-                            DispatchQueue.concurrentPerform(iterations: F.count) { i in
+                            func pass1(_ i: Int) {
                                 let src = base + i * F.rows * pitch
                                 if hasPrev {
-                                    if let gpuMask {
-                                        if !gpuMask[i] { return }
-                                    } else {
-                                        let old = prev + i * F.stripBytes
-                                        let same = pitch == F.pitch
-                                            ? memcmp(src, old, F.stripBytes) == 0
-                                            : (0..<F.rows).allSatisfy { memcmp(src + $0 * pitch, old + $0 * F.pitch, F.pitch) == 0 }
-                                        if same { return }
+                                    let forced = (forceMask & (1 << UInt64(i))) != 0
+                                    if !forced {
+                                        if let gpuMask {
+                                            if !gpuMask[i] { return }
+                                        } else {
+                                            let old = diffSource + i * F.stripBytes
+                                            let same = pitch == F.pitch
+                                                ? memcmp(src, old, F.stripBytes) == 0
+                                                : (0..<F.rows).allSatisfy { memcmp(src + $0 * pitch, old + $0 * F.pitch, F.pitch) == 0 }
+                                            if same { return }
+                                        }
                                     }
                                     flag[i] = true
                                 }
@@ -769,13 +1068,17 @@ public final class RetinaEncoder {
                                         // that scrolls looks like a fade to the sampler, and these votes form the hint
                                         // that pass 2 then tries on every in-place strip (0.001 vs 1.3 MB per frame).
                                         if i % Self.inPlaceSentinel == 0 {
-                                            vote[i] = RetinaMotion.estimateOffset(src, index: i, rows: rows)
+                                            vote[i] = RetinaMotion.estimateOffset(src, index: i, rows: rows, guesses: guesses)
                                         }
                                     } else if !photoMode || !photoBefore[i] || i % Self.photoSentinel == 0 {
-                                        vote[i] = RetinaMotion.estimateOffset(src, index: i, rows: rows)
+                                        vote[i] = RetinaMotion.estimateOffset(src, index: i, rows: rows, guesses: guesses)
                                     }
                                 }
                             }
+                            (lastWasPictures ? busyScanPace : scanPace)
+                                .run(items: scanned.count,
+                                     limit: lastWasPictures ? Self.workerLimit : Self.scanWorkerLimit,
+                                     interval: inBurst ? interval : nil) { _, k in pass1(scanned[k]) }
                           }
                         }
                     }
@@ -787,7 +1090,8 @@ public final class RetinaEncoder {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - scanStart - checkNs) / 1e6
             lastScan = (scannedOnGPU, ms)
             if !(scannedOnGPU && gpu.lastWasCold) { gpuPolicy.record(gpu: true, ms: ms, failed: !scannedOnGPU) }
-        } else if hasPrevAtStart, gpuDiffStorage != nil {
+        } else if hasPrevAtStart {
+            // Also with the GPU scan off: the log's scan time comes from here.
             let ms = Double(DispatchTime.now().uptimeNanoseconds - scanStart) / 1e6
             lastScan = (false, ms)
             // A frame the strip rule sent to the CPU carries the pass 1 work of a large change: not the policy's.
@@ -799,7 +1103,17 @@ public final class RetinaEncoder {
             mask |= 1 << UInt64(i)
         }
         recentChanged = changed.count
-        guard !changed.isEmpty else { return nil }
+        guard !changed.isEmpty else {
+            let cpuWallMs = Double(DispatchTime.now().uptimeNanoseconds - cpuEncodeStart) / 1e6
+            let dtMs = lastCPUEncodeAt >= 0 ? max(16.0, (now - lastCPUEncodeAt) * 1000.0) : 1000.0
+            lastCPUEncodeAt = now
+            let scanThreadMs = (lastWasPictures ? busyScanPace : scanPace).lastThreadMs
+            let instantDuty = min(Double(Self.workerLimit), scanThreadMs / dtMs)
+            cpuDutyEMA = dtMs > 500.0 ? instantDuty * 0.3 : (cpuDutyEMA * 0.7 + instantDuty * 0.3)
+            cpuMsEMA = cpuMsEMA.map { $0 + (cpuWallMs - $0) * 0.2 } ?? cpuWallMs
+            lastWasPictures = false
+            return nil
+        }
 
         // One frame-wide scroll vector: the most common non-zero per-strip estimate (needs two votes). Ties go to the
         // smaller, then first-seen vector, so the same frames always produce the same bytes.
@@ -814,6 +1128,14 @@ public final class RetinaEncoder {
             for c in counts where best == nil || c.n > best!.n
                 || (c.n == best!.n && abs(c.x) + abs(c.y) < abs(best!.x) + abs(best!.y)) { best = c }
             if let best, best.n >= 2 { hint = (best.x, best.y) }
+        }
+        // Remember where this frame moved (also a single strip's vote) for the next frame's search.
+        for i in changed where reuseSlot[i] < 0 && (votes[i].x != 0 || votes[i].y != 0) {
+            let moved = hint ?? votes[i]
+            recentScrolls.removeAll { $0.x == moved.x && $0.y == moved.y }
+            recentScrolls.insert(moved, at: 0)
+            if recentScrolls.count > 3 { recentScrolls.removeLast() }
+            break
         }
 
         // Stash plan (serial, ascending strips, so output is deterministic): a strip about to change after resting for
@@ -846,26 +1168,31 @@ public final class RetinaEncoder {
         let useVotes = pitch == F.pitch
 
         // Pass 2: copy each changed strip into `next` once, then encode it from there (hot in cache).
+        // Skip copying into `rawPrev` while no chroma strips exist (saves 59 MB/frame on desktop scrolls);
+        // any strip that transitions into Tag 9 chroma saves its raw strip before in-place reconstruction.
+        let keepRawPrev = rawPrev != nil && prevChromaMask != 0
         var payloads = [Data?](repeating: nil, count: F.count)
         let pool = scratch
         // Changed strips are handed out one at a time (a photo strip costs several times a UI strip, so a fixed
         // stride left most workers idle while one finished its share).
-        let claim = StripClaim()
         payloads.withUnsafeMutableBufferPointer { out in
-            DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                for slot in stride(from: worker, to: carried.count, by: workers) {
-                    let i = carried[slot]
+            // The carried strips first, then the changed ones, each claimed by whichever thread is free.
+            encodePace.run(items: carried.count + changed.count, limit: workers, interval: inBurst ? interval : nil) { worker, item in
+                if item < carried.count {
+                    let i = carried[item]
                     memcpy(next + i * F.stripBytes, prev + i * F.stripBytes, F.stripBytes)
+                    return
                 }
                 let work = pool[worker]
-                while let slot = claim.next(below: changed.count) {
-                    let i = changed[slot]
+                do {
+                    let i = changed[item - carried.count]
                     let src = base + i * F.rows * pitch, dst = next + i * F.stripBytes
                     if pitch == F.pitch {
                         memcpy(dst, src, F.stripBytes)
                     } else {
                         for row in 0..<F.rows { memcpy(dst + row * F.pitch, src + row * pitch, F.pitch) }
                     }
+                    if keepRawPrev, let rawPrev { memcpy(rawPrev + i * F.stripBytes, dst, F.stripBytes) }
                     let old: UnsafeRawPointer? = hasPrev ? UnsafeRawPointer(prev + i * F.stripBytes) : nil
                     func wrap(_ inner: Data) -> Data {
                         let slot = stashSlot[i]
@@ -880,7 +1207,7 @@ public final class RetinaEncoder {
                     if reuseSlot[i] >= 0 {
                         let slot = reuseSlot[i]
                         out[i] = wrap(Data([RetinaStripCache.reuseTag, UInt8(slot >> 8), UInt8(slot & 0xFF)]))
-                        continue
+                        return
                     }
                     // An in-place strip still gets the frame-wide scroll hint tried (with its zero vote, so no search):
                     // a low-contrast page scrolling under the hint looks like a fade to the sampler.
@@ -888,6 +1215,22 @@ public final class RetinaEncoder {
                     if !rows.isEmpty, !inPlace[i] || hint != nil {
                         motionPlan = RetinaMotion.plan(dst, index: i, rows: rows, hint: hint,
                                                        estimated: useVotes || inPlace[i] ? votes[i] : nil)
+                    }
+                    // Tag 9 RetinaChroma on CPU fallback when enabled & strip passes Smart Text protection.
+                    if (motionPlan?.dirtyTiles ?? Int.max) > Self.photoFirstTiles, activeChroma,
+                       (!mode.protectsText || RetinaChroma.isVideoStrip(base, pitch: pitch, index: i, depth8: depth8)) {
+                        if !keepRawPrev, let rawPrev { memcpy(rawPrev + i * F.stripBytes, dst, F.stripBytes) }
+                        let n = work.output.withUnsafeMutableBytes { outBuf -> Int? in
+                            RetinaChroma.encode(dst, is420: mode.is420, depth8: depth8,
+                                                mergeChroma: mode == .smart420LowBandwidth, reconstructed: dst,
+                                                output: outBuf.baseAddress!, capacity: outBuf.count)
+                        }
+                        if let n {
+                            out[i] = wrap(work.output.withUnsafeBytes { copiedData($0.baseAddress!, count: n) })
+                            return
+                        }
+                        // Overflowed (rare noise): restore exact raw pixels into `dst` from `rawPrev` before lossless fallback.
+                        if let rawPrev { memcpy(dst, rawPrev + i * F.stripBytes, F.stripBytes) }
                     }
                     // A strip that a motion record cannot mostly copy (more than `photoFirstTiles` of its 40 tiles would
                     // be residuals) and that the photo codec wins on samples is a picture in motion: take the photo
@@ -901,11 +1244,12 @@ public final class RetinaEncoder {
                         photoTried = true
                         if let record = Self.photoRecord(dst, old: old, layout: photoLayout, work: work) {
                             out[i] = wrap(record)
-                            continue
+                            return
                         }
                     }
                     let motion = motionPlan.flatMap {
-                        RetinaMotion.encode(dst, index: i, rows: rows, plan: $0, scratch: &work.residual, output: &work.output)
+                        RetinaMotion.encode(dst, index: i, rows: rows, plan: $0, scratch: &work.residual,
+                                            output: &work.output, lz4Scratch: work.lz4Frame)
                     }
                     // A motion record with at most half its tiles dirty is kept without trying the full-strip
                     // filters: that trial (filter + LZ4 of 1.3 MB) rarely wins and dominated scroll encode time.
@@ -920,7 +1264,7 @@ public final class RetinaEncoder {
                         } else {
                             out[i] = wrap(motion)
                         }
-                        continue
+                        return
                     }
                     let photo = photoTried ? nil : photoLayout
                     let full = gpuChunks ? Self.encodeChunked(dst, old: old, work: work, photo: photo)
@@ -931,20 +1275,108 @@ public final class RetinaEncoder {
         }
         // Commit encoder state only once the frame exists, so a throwing init cannot desync it from `number`.
         let frame = try F(number: number, mask: mask, strips: changed.map { payloads[$0]! })
-        if photoLayout != nil {
-            var count = 0
-            for i in 0..<F.count {
-                var photo = false
-                if let s = payloads[i] {
-                    let inner = s.count < F.stripBytes && s.first == RetinaStripCache.stashTag && s.count > 3 ? s[s.startIndex + 3] : s.first
-                    photo = s.count < F.stripBytes && inner == RetinaPhoto.tag
-                }
-                // An unchanged strip keeps its mark: a paused or slower video is still a picture in motion.
-                if payloads[i] != nil { wasPhoto[i] = photo }
-                if photo { count += 1 }
+        let oldPrevChromaMask = prevChromaMask
+        var photoCount = 0, chromaCount = 0, heavyCount = 0, stationaryDirtyCount = 0
+        for i in 0..<F.count {
+            guard let s = payloads[i] else { continue }
+            if s.count == F.stripBytes {
+                heavyCount += 1
+                if photoLayout != nil || activeChroma { wasPhoto[i] = false }
+                prevChromaMask &= ~(1 << UInt64(i))
+                continue
             }
-            lastPhotoStrips = count
+            let wrapped = s.first == RetinaStripCache.stashTag && s.count > 3
+            let baseIdx = wrapped ? 3 : 0
+            let inner = s[s.startIndex + baseIdx]
+            let isPhoto = inner == RetinaPhoto.tag
+            let isChroma = inner == RetinaChroma.tag
+            if photoLayout != nil || activeChroma { wasPhoto[i] = isPhoto || isChroma }
+            if isPhoto { photoCount += 1; heavyCount += 1 }
+            if isChroma {
+                chromaCount += 1
+                heavyCount += 1
+                prevChromaMask |= 1 << UInt64(i)
+            } else if inner == RetinaMotion.tag {
+                if s.count >= baseIdx + 21 {
+                    let (dy, movedMask, dirtyMask) = s.withUnsafeBytes { b in
+                        (Int(Int16(bigEndian: b.loadUnaligned(fromByteOffset: baseIdx + 3, as: Int16.self))),
+                         UInt64(bigEndian: b.loadUnaligned(fromByteOffset: baseIdx + 5, as: UInt64.self)),
+                         UInt64(bigEndian: b.loadUnaligned(fromByteOffset: baseIdx + 13, as: UInt64.self)))
+                    }
+                    if movedMask == 0 && dirtyMask.nonzeroBitCount >= 4 {
+                        stationaryDirtyCount += 1
+                    }
+                    let all40: UInt64 = (1 << 40) - 1
+                    let hasCleanStat = (dirtyMask | movedMask) != all40
+                    let hasCleanMoved = (movedMask & ~dirtyMask) != 0
+                    var retainsChroma = false
+                    if hasCleanStat && (oldPrevChromaMask & (1 << UInt64(i))) != 0 {
+                        retainsChroma = true
+                    }
+                    if !retainsChroma && hasCleanMoved && oldPrevChromaMask != 0 {
+                        let s0 = max(0, min(F.count - 1, (i * F.rows + dy) / F.rows))
+                        let s1 = max(0, min(F.count - 1, (i * F.rows + F.rows - 1 + dy) / F.rows))
+                        if (oldPrevChromaMask & ((1 << UInt64(s0)) | (1 << UInt64(s1)))) != 0 {
+                            retainsChroma = true
+                        }
+                    }
+                    if retainsChroma { prevChromaMask |= 1 << UInt64(i) }
+                    else { prevChromaMask &= ~(1 << UInt64(i)) }
+                } else {
+                    prevChromaMask &= ~(1 << UInt64(i))
+                }
+            } else if inner == RetinaStripCache.reuseTag {
+                prevChromaMask &= ~(1 << UInt64(i))
+            } else {
+                // Only count genuinely heavy full strips (>= 32 KB compressed); tiny flat-UI LZ4 strips are cheaper on CPU
+                // and would fall back to CPU on GPU anyway.
+                if s.count >= 32_768 { heavyCount += 1 }
+                prevChromaMask &= ~(1 << UInt64(i))
+            }
         }
+        if let rawPrev, oldPrevChromaMask == 0 {
+            if prevChromaMask != 0 {
+                // First chroma strip emitted on CPU: sync all non-chroma strips into `rawPrev` once.
+                for s in 0..<F.count where (prevChromaMask & (1 << UInt64(s))) == 0 {
+                    let srcPtr = flags[s] ? next : prev
+                    memcpy(rawPrev + s * F.stripBytes, srcPtr + s * F.stripBytes, F.stripBytes)
+                }
+                rawPrevStale = false
+            } else {
+                rawPrevStale = true
+            }
+        }
+        let cpuWallMs = Double(DispatchTime.now().uptimeNanoseconds - cpuEncodeStart) / 1e6
+        let scanThreadMs = (lastWasPictures ? busyScanPace : scanPace).lastThreadMs
+        let cpuThreadMs = scanThreadMs + encodePace.lastThreadMs
+        let dtMs = lastCPUEncodeAt >= 0 ? max(16.0, (now - lastCPUEncodeAt) * 1000.0) : 1000.0
+        lastCPUEncodeAt = now
+        let instantDuty = min(Double(Self.workerLimit), cpuThreadMs / dtMs)
+        cpuDutyEMA = dtMs > 500.0 ? instantDuty * 0.3 : (cpuDutyEMA * 0.7 + instantDuty * 0.3)
+        cpuMsEMA = cpuMsEMA.map { $0 + (cpuWallMs - $0) * 0.2 } ?? cpuWallMs
+        if gpuEncodeMode == .adaptive, gpuDiffFailure == nil, gpuEncodePolicy.useGPU() {
+            if cpuDutyEMA > 0.32 && changed.count >= 4 {
+                cpuHighDutyStreak += 1
+            } else {
+                cpuHighDutyStreak = 0
+            }
+            let dutyPromote = cpuHighDutyStreak >= 4
+            let shouldPromote = heavyCount >= 4
+                || (activeChroma && chromaTiles && stationaryDirtyCount >= 6)
+                || (activeChroma && chromaTiles && stationaryDirtyCount >= 4 && cpuDutyEMA > 0.28)
+                || dutyPromote
+            if shouldPromote {
+                gpuModeActive = true
+                gpuLightStreak = 0
+                gpuPromotedForDuty = dutyPromote
+                cpuHighDutyStreak = 0
+                lastGPUEncodeAt = now
+            }
+        }
+        lastPhotoStrips = photoCount
+        lastChromaStrips = chromaCount
+        lastWasPictures = (photoCount + chromaCount) > 8
+        pendingRefreshMask = 0
         if let cache {
             var reused = 0, stashed = [Int]()
             for i in changed {
@@ -966,6 +1398,425 @@ public final class RetinaEncoder {
         current ^= 1
         number &+= 1
         return frame
+    }
+
+    /// Single-Command-Buffer Metal GPU encoding path on Apple Silicon. Returns nil to fall back seamlessly to CPU `encode`.
+    private func encodeOnGPU(
+        pixel: CVPixelBuffer, now: Double, prev: UnsafeMutableRawPointer, next: UnsafeMutableRawPointer,
+        diffSource: UnsafeMutableRawPointer, depth8: Bool, mode: RetinaQualityMode,
+        activeChroma: Bool, gpuEnc: RetinaGPUEncoder
+    ) throws -> (frame: RetinaFrame?, ())? {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+
+        // Periodic spot-check (first GPU frame, format change, every 3600 GPU frames = 60s at 60fps): when
+        // `diffSource == rawPrev`, `runFrame` updates `rawPrev` in place, so capture expected CPU diff flags first.
+        var checkNs: UInt64 = 0
+        var preCPUChanged: [Bool]?
+        let format = CVPixelBufferGetPixelFormatType(pixel)
+        let doSpotCheck = hasPrev && (gpuFrames == 0 || format != gpuFormat || (gpuFrames + 1) % 3600 == 0)
+        if doSpotCheck && diffSource == rawPrev {
+            let c0 = DispatchTime.now().uptimeNanoseconds
+            if CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess {
+                defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+                if let base = CVPixelBufferGetBaseAddress(pixel), CVPixelBufferGetBytesPerRow(pixel) == F.pitch {
+                    var expected = [Bool](repeating: false, count: F.count)
+                    expected.withUnsafeMutableBufferPointer { w in
+                        DispatchQueue.concurrentPerform(iterations: F.count) { i in
+                            w[i] = memcmp(base + i * F.stripBytes, diffSource + i * F.stripBytes, F.stripBytes) != 0
+                        }
+                    }
+                    preCPUChanged = expected
+                }
+            }
+            checkNs += DispatchTime.now().uptimeNanoseconds - c0
+        }
+
+        let photoBefore = wasPhoto
+        let photoMode = !Self.photoSearchAll && photoBefore.reduce(0) { $0 + ($1 ? 1 : 0) } >= Self.photoModeStrips
+        let skipMotion: [Bool] = (0..<F.count).map { i in
+            !motionCopies || (photoMode && photoBefore[i] && i % Self.photoSentinel != 0)
+        }
+        var eligibleStashMask: UInt64 = 0
+        if cache != nil && hasPrev {
+            for i in 0..<F.count where now - lastChanged[i] >= stashMinAge {
+                eligibleStashMask |= 1 << UInt64(i)
+            }
+        }
+        let forceMask = pendingRefreshMask
+        let photoRankEnabled = (photoLayout ?? 0) == 3
+        // Pre-lease a pooled 16 MB slab so the GPU packs DR20 wire frames directly inside the SAME command buffer!
+        let preLease = (photoLayout != nil || activeChroma)
+            ? gpuStripArena.take(minCapacity: 16 << 20, device: gpuEnc.device) : nil
+
+        guard let res = gpuEnc.runFrame(
+            pixel: pixel,
+            diffSrc: diffSource,
+            prevRef: prev,
+            nextRef: next,
+            rawPrev: rawPrev,
+            cache: cache,
+            hasPrev: hasPrev,
+            depth8: depth8,
+            motionCopies: motionCopies,
+            photoEnabled: photoLayout != nil,
+            photoRank: photoRankEnabled,
+            chromaEnabled: activeChroma,
+            predict420: predict420,
+            chromaTiles: chromaTiles,
+            qualityMode: mode,
+            lastMask: lastMask,
+            forcedChangedMask: forceMask,
+            prevChromaMask: prevChromaMask,
+            eligibleStashMask: eligibleStashMask,
+            frameNumber: number,
+            recentScrolls: recentScrolls,
+            skipMotion: skipMotion,
+            wireOutBuffer: preLease?.slab.buffer
+        ) else {
+            gpuEncodePolicy.record(ms: 99, failed: true, now: now)
+            return nil
+        }
+
+        if hasPrev {
+            gpuFrames += 1
+            if doSpotCheck {
+                gpuFormat = format
+                let c0 = DispatchTime.now().uptimeNanoseconds
+                let gpuRawChanged = (0..<F.count).map { res.stripInfo[$0].rawChanged != 0 }
+                var mismatchReason: String?
+                if let expected = preCPUChanged {
+                    if let bad = (0..<F.count).first(where: { expected[$0] != gpuRawChanged[$0] }) {
+                        mismatchReason = "strip \(bad) flag differs from memcmp"
+                    }
+                } else if CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess {
+                    defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+                    if let base = CVPixelBufferGetBaseAddress(pixel), CVPixelBufferGetBytesPerRow(pixel) == F.pitch {
+                        mismatchReason = spotCheck(base, prev: diffSource, mask: gpuRawChanged)
+                    }
+                }
+                checkNs += DispatchTime.now().uptimeNanoseconds - c0
+                if let reason = mismatchReason {
+                    gpuDiffFailure = reason
+                    gpuEncoderStorage = nil
+                    gpuDiffStorage = nil
+                    if diffSource == rawPrev {
+                        pendingRefreshMask = F.fullMask
+                    }
+                    NSLog("RetinaEncoder: GPU encoder disabled after spot check: %@", reason)
+                    return nil
+                }
+            }
+        }
+
+        let gpuMs = Double(DispatchTime.now().uptimeNanoseconds - t0 - checkNs) / 1e6
+        if !gpuEnc.lastWasCold { gpuEncodePolicy.record(ms: gpuMs, failed: false, now: now) }
+        lastScan = (true, gpuMs)
+
+        var changed = [Int]()
+        var mask: UInt64 = 0
+        for i in 0..<F.count where res.stripInfo[i].changed != 0 {
+            changed.append(i)
+            mask |= 1 << UInt64(i)
+        }
+        recentChanged = changed.count
+        guard !changed.isEmpty else {
+            lastEncodedOnGPU = true
+            lastGPUEncodeAt = now
+            lastPhotoStrips = 0
+            lastChromaStrips = 0
+            lastWasPictures = false
+            if gpuEncodeMode == .adaptive, hasPrev, gpuModeActive {
+                gpuLightStreak += 1
+                if gpuLightStreak >= 4 {
+                    gpuModeActive = false
+                    gpuLightStreak = 0
+                    gpuPromotedForDuty = false
+                }
+            }
+            return (nil, ())
+        }
+
+        // Update recentScrolls from GPU hint/vote so next frame's motion search hits the fast-path!
+        let movedVec = (x: Int(res.hint.movedX), y: Int(res.hint.movedY))
+        if movedVec.x != 0 || movedVec.y != 0 {
+            recentScrolls.removeAll { $0.x == movedVec.x && $0.y == movedVec.y }
+            recentScrolls.insert(movedVec, at: 0)
+            if recentScrolls.count > 3 { recentScrolls.removeLast() }
+        }
+
+        // Collect GPU REUSE hits and compute deterministic strip-stash plan (same policy as CPU path).
+        var reuseSlot = [Int](repeating: -1, count: F.count)
+        for i in changed { reuseSlot[i] = Int(res.reuseSlots[i]) }
+
+        var stashSlot = [Int](repeating: -1, count: F.count)
+        if let cache, hasPrev, eligibleStashMask != 0 {
+            var pinned = [Bool](repeating: false, count: cache.count)
+            for i in changed where reuseSlot[i] >= 0 { pinned[reuseSlot[i]] = true }
+            var planned = [Int]()
+            for i in changed where now - lastChanged[i] >= stashMinAge {
+                let old = UnsafeRawPointer(prev + i * F.stripBytes), fp = prevFP[i]
+                if cache.findMatch(old, pitch: F.pitch, fingerprint: fp) != nil { continue }
+                if planned.contains(where: { prevFP[$0] == fp && memcmp(old, prev + $0 * F.stripBytes, F.stripBytes) == 0 }) {
+                    continue
+                }
+                if let victim = cache.pickVictim(forStrip: i, pinned: pinned) {
+                    stashSlot[i] = victim
+                    pinned[victim] = true
+                    planned.append(i)
+                }
+            }
+        }
+
+        // If GPU already packed the full DR20 wire frame directly into `preLease`, zero CPU memcpy needed!
+        let packed = res.wirePacked && preLease != nil
+        var slabLease: GPUStripArena.Lease? = packed ? preLease : nil
+        var slabCursor = 0
+        if !packed {
+            var totalGPUBytes = 0
+            for i in changed where reuseSlot[i] < 0 {
+                let route = res.plans[i].route
+                if (route >= 2 && route <= 6) || route == 8 || route == 9 {
+                    let sz = Int(res.compactSizes[i])
+                    if sz > 0 { totalGPUBytes += sz + (stashSlot[i] >= 0 ? 3 : 0) }
+                }
+            }
+            if totalGPUBytes > 0 {
+                if let preLease, preLease.slab.capacity >= totalGPUBytes {
+                    slabLease = preLease
+                } else {
+                    slabLease = gpuStripArena.take(minCapacity: totalGPUBytes, device: gpuEnc.device)
+                }
+            }
+        }
+
+        var payloads = [Data?](repeating: nil, count: F.count)
+        var cpuStrips = [Int]()
+        for i in changed {
+            func wrap(_ inner: Data) -> Data {
+                let slot = stashSlot[i]
+                guard slot >= 0, inner.count <= RetinaStripCache.maxStashInnerBytes else { return inner }
+                var record = Data(capacity: 3 + inner.count)
+                record.append(RetinaStripCache.stashTag)
+                record.append(UInt8(slot >> 8))
+                record.append(UInt8(slot & 0xFF))
+                record.append(inner)
+                return record
+            }
+            if reuseSlot[i] >= 0 {
+                // `enc_ref_copy` already copied cacheStorage[slot] -> next (and rawPrev) on GPU!
+                let slot = reuseSlot[i]
+                payloads[i] = wrap(Data([RetinaStripCache.reuseTag, UInt8(slot >> 8), UInt8(slot & 0xFF)]))
+                continue
+            }
+            let plan = res.plans[i]
+            if (plan.route >= 2 && plan.route <= 6) || plan.route == 8 || plan.route == 9 {
+                let sz = Int(res.compactSizes[i])
+                if sz > 0 {
+                    if packed, let lease = slabLease {
+                        let dst = lease.slab.base + Int(res.wireStripOffsets[i])
+                        payloads[i] = Data(bytesNoCopy: dst, count: sz,
+                                           deallocator: .custom { _, _ in withExtendedLifetime(lease) {} })
+                    } else if let lease = slabLease {
+                        let slot = stashSlot[i]
+                        let wrapStash = slot >= 0 && sz <= RetinaStripCache.maxStashInnerBytes
+                        let dst = lease.slab.base + slabCursor
+                        let total = wrapStash ? sz + 3 : sz
+                        if wrapStash {
+                            dst.storeBytes(of: RetinaStripCache.stashTag, as: UInt8.self)
+                            dst.storeBytes(of: UInt8(slot >> 8), toByteOffset: 1, as: UInt8.self)
+                            dst.storeBytes(of: UInt8(slot & 0xFF), toByteOffset: 2, as: UInt8.self)
+                            memcpy(dst + 3, res.compactOut + i * F.stripBytes, sz)
+                        } else {
+                            memcpy(dst, res.compactOut + i * F.stripBytes, sz)
+                        }
+                        slabCursor += total
+                        payloads[i] = Data(bytesNoCopy: dst, count: total,
+                                           deallocator: .custom { _, _ in withExtendedLifetime(lease) {} })
+                    } else {
+                        payloads[i] = wrap(copiedData(res.compactOut + i * F.stripBytes, count: sz))
+                    }
+                    continue
+                }
+                if (plan.route == 5 || plan.route == 6 || plan.route == 8 || plan.route == 9), let rawPrev {
+                    memcpy(next + i * F.stripBytes, rawPrev + i * F.stripBytes, F.stripBytes)
+                }
+                cpuStrips.append(i)
+            } else if plan.route == 1 && plan.dirtyCount == 0 {
+                var rec = Data(count: 21)
+                let moved = UInt64(plan.movedLo) | (UInt64(plan.movedHi) << 32)
+                rec.withUnsafeMutableBytes { dst in
+                    dst[0] = RetinaMotion.tag
+                    dst.storeBytes(of: Int16(plan.dx).bigEndian, toByteOffset: 1, as: Int16.self)
+                    dst.storeBytes(of: Int16(plan.dy).bigEndian, toByteOffset: 3, as: Int16.self)
+                    dst.storeBytes(of: moved.bigEndian, toByteOffset: 5, as: UInt64.self)
+                    dst.storeBytes(of: UInt64(0).bigEndian, toByteOffset: 13, as: UInt64.self)
+                }
+                payloads[i] = wrap(rec)
+            } else {
+                cpuStrips.append(i)
+            }
+        }
+
+        if !cpuStrips.isEmpty {
+            var burst = retina_interval_token()
+            let inBurst = interval != nil && retina_interval_begin(interval, Self.intervalDeadline, &burst) == 0
+            defer { if inBurst { retina_interval_end(interval, &burst) } }
+            let burstInterval = inBurst ? interval : nil
+            let workers = max(1, min(Self.workerLimit, cpuStrips.count, 4))
+            while scratch.count < workers { scratch.append(Scratch()) }
+            let pool = scratch
+            let hasPrevLocal = hasPrev
+            let gpuChunksLocal = gpuChunks
+            let photoLocal = photoLayout
+            payloads.withUnsafeMutableBufferPointer { out in
+                func finish(_ worker: Int, _ idx: Int) {
+                    let i = cpuStrips[idx]
+                    let work = pool[worker]
+                    let plan = res.plans[i]
+                    func wrap(_ inner: Data) -> Data {
+                        let slot = stashSlot[i]
+                        guard slot >= 0, inner.count <= RetinaStripCache.maxStashInnerBytes else { return inner }
+                        var record = Data(capacity: 3 + inner.count)
+                        record.append(RetinaStripCache.stashTag)
+                        record.append(UInt8(slot >> 8))
+                        record.append(UInt8(slot & 0xFF))
+                        record.append(inner)
+                        return record
+                    }
+                    if plan.route == 1, plan.dirtyCount > 0 {
+                        let count = Int(plan.dirtyCount) * RetinaGPUEncoder.motionTileWords * 4
+                        let cap = 21 + min(count + count / 128 + 64, F.stripBytes - 22)
+                        if work.output.count < cap { work.output.count = cap }
+                        let moved = UInt64(plan.movedLo) | (UInt64(plan.movedHi) << 32)
+                        let dirty = UInt64(plan.dirtyLo) | (UInt64(plan.dirtyHi) << 32)
+                        let resPtr = (res.dirtyResiduals + Int(plan.residualOffset) * 4).assumingMemoryBound(to: UInt8.self)
+                        let written = work.output.withUnsafeMutableBytes { dst -> Int in
+                            dst[0] = RetinaMotion.tag
+                            dst.storeBytes(of: Int16(plan.dx).bigEndian, toByteOffset: 1, as: Int16.self)
+                            dst.storeBytes(of: Int16(plan.dy).bigEndian, toByteOffset: 3, as: Int16.self)
+                            dst.storeBytes(of: moved.bigEndian, toByteOffset: 5, as: UInt64.self)
+                            dst.storeBytes(of: dirty.bigEndian, toByteOffset: 13, as: UInt64.self)
+                            return compression_encode_buffer(dst.bindMemory(to: UInt8.self).baseAddress! + 21,
+                                                             cap - 21, resPtr, count, work.lz4Frame, COMPRESSION_LZ4)
+                        }
+                        if written > 0 {
+                            out[i] = wrap(work.output.withUnsafeBytes { copiedData($0.baseAddress!, count: 21 + written) })
+                            return
+                        }
+                    }
+                    let dst = next + i * F.stripBytes
+                    let old: UnsafeRawPointer? = hasPrevLocal ? UnsafeRawPointer(prev + i * F.stripBytes) : nil
+                    let full = gpuChunksLocal
+                        ? Self.encodeChunked(dst, old: old, work: work, photo: photoLocal)
+                        : Self.encodeStrip(dst, old: old, work: work, photo: photoLocal)
+                    out[i] = wrap(full)
+                }
+                if workers == 1 {
+                    for idx in 0..<cpuStrips.count { finish(0, idx) }
+                } else {
+                    DispatchQueue.concurrentPerform(iterations: workers) { w in
+                        var tok = retina_interval_token()
+                        let joined = burstInterval != nil && retina_interval_join(burstInterval, &tok) == 0
+                        defer { if joined { retina_interval_leave(burstInterval, &tok) } }
+                        for idx in stride(from: w, to: cpuStrips.count, by: workers) { finish(w, idx) }
+                    }
+                }
+            }
+        }
+
+        var frame = try F(number: number, mask: mask, strips: changed.map { payloads[$0]! })
+        if packed, let lease = slabLease {
+            let bytes = UnsafeRawBufferPointer(start: lease.slab.base, count: res.wireTotalBytes)
+            frame.packedWire = DispatchData(bytesNoCopy: bytes, deallocator: .custom(nil) { withExtendedLifetime(lease) {} })
+        }
+        let oldPrevChromaMask = prevChromaMask
+        var photoCount = 0, chromaCount = 0
+        for i in 0..<F.count {
+            guard let s = payloads[i] else { continue }
+            let inner = s.count < F.stripBytes && s.first == RetinaStripCache.stashTag && s.count > 3
+                ? s[s.startIndex + 3] : s.first
+            let isPhoto = s.count < F.stripBytes && inner == RetinaPhoto.tag
+            let isChroma = s.count < F.stripBytes && inner == RetinaChroma.tag
+            if photoLayout != nil || activeChroma { wasPhoto[i] = isPhoto || isChroma }
+            if isPhoto { photoCount += 1 }
+            if isChroma {
+                chromaCount += 1
+                prevChromaMask |= 1 << UInt64(i)
+            } else if res.plans[i].route == 1 {
+                // Motion strip: track whether clean stationary OR clean shifted tiles copied from any chroma strip.
+                let plan = res.plans[i]
+                let dirtyMask = UInt64(plan.dirtyLo) | (UInt64(plan.dirtyHi) << 32)
+                let movedMask = UInt64(plan.movedLo) | (UInt64(plan.movedHi) << 32)
+                let all40: UInt64 = (1 << 40) - 1
+                let hasCleanStat = (dirtyMask | movedMask) != all40
+                let hasCleanMoved = (movedMask & ~dirtyMask) != 0
+                var retainsChroma = false
+                if hasCleanStat && (oldPrevChromaMask & (1 << UInt64(i))) != 0 {
+                    retainsChroma = true
+                }
+                if !retainsChroma && hasCleanMoved && oldPrevChromaMask != 0 {
+                    let s0 = max(0, min(F.count - 1, (i * F.rows + Int(plan.dy)) / F.rows))
+                    let s1 = max(0, min(F.count - 1, (i * F.rows + F.rows - 1 + Int(plan.dy)) / F.rows))
+                    if (oldPrevChromaMask & ((1 << UInt64(s0)) | (1 << UInt64(s1)))) != 0 {
+                        retainsChroma = true
+                    }
+                }
+                if retainsChroma {
+                    prevChromaMask |= 1 << UInt64(i)
+                } else {
+                    prevChromaMask &= ~(1 << UInt64(i))
+                }
+            } else {
+                prevChromaMask &= ~(1 << UInt64(i))
+            }
+        }
+        lastPhotoStrips = photoCount
+        lastChromaStrips = chromaCount
+        lastEncodedOnGPU = true
+        lastGPUEncodeAt = now
+        if gpuEncodeMode == .adaptive {
+            if !hasPrev {
+                gpuModeActive = true
+                gpuLightStreak = 0
+                gpuPromotedForDuty = false
+            } else if photoCount + chromaCount >= 2 {
+                gpuModeActive = true
+                gpuLightStreak = 0
+                gpuPromotedForDuty = false
+            } else if gpuPromotedForDuty && changed.count >= 20 {
+                gpuLightStreak = 0
+            } else if gpuModeActive {
+                gpuLightStreak += 1
+                if gpuLightStreak >= 8 {
+                    gpuModeActive = false
+                    gpuLightStreak = 0
+                    gpuPromotedForDuty = false
+                }
+            }
+        }
+        lastWasPictures = (photoCount + chromaCount) > 8
+        pendingRefreshMask = 0
+        if let cache {
+            var reused = 0, stashed = [Int]()
+            for i in changed {
+                if let record = payloads[i], record.first == RetinaStripCache.stashTag { stashed.append(i) }
+                if reuseSlot[i] >= 0 { cache.touch(reuseSlot[i]); reused += 1 }
+            }
+            for i in stashed {
+                cache.commit(slot: stashSlot[i], from: prev + i * F.stripBytes, fingerprint: prevFP[i], originStrip: i)
+            }
+            for i in changed {
+                let info = res.stripInfo[i]
+                prevFP[i] = UInt64(info.fpLo) | (UInt64(info.fpHi) << 32)
+                lastChanged[i] = now
+            }
+            lastCacheStats = (reused, stashed.count)
+        }
+        self.hasPrev = true
+        lastMask = mask
+        current ^= 1
+        number &+= 1
+        return (frame, ())
     }
 
     /// Chunked record (`RetinaChunked`), or the raw strip when it cannot be smaller.
@@ -992,7 +1843,7 @@ public final class RetinaEncoder {
             destination[0] = filter.rawValue
             func compress(_ ptr: UnsafeRawPointer) -> Int {
                 compression_encode_buffer(destination + 1, F.stripBytes - 2, ptr.assumingMemoryBound(to: UInt8.self),
-                                          F.stripBytes, nil, COMPRESSION_LZ4)
+                                          F.stripBytes, work.lz4Frame, COMPRESSION_LZ4)
             }
             if filter == .plain { return compress(strip) }
             return work.residual.withUnsafeMutableBytes { tmp in
@@ -1258,6 +2109,28 @@ public final class RetinaDecoder {
                     packed.withUnsafeBytes { copy($0.baseAddress!, sourcePitch: F.pitch) }
                     return
                 }
+                if input[0] == RetinaChroma.tag {
+                    var packed = [UInt8](repeating: 0, count: F.stripBytes)
+                    var packedPrior: [UInt8]? = nil
+                    if input.count >= 2 && (input[1] & RetinaChroma.tileMaskedBit) != 0, let oldBase {
+                        var p = [UInt8](repeating: 0, count: F.stripBytes)
+                        p.withUnsafeMutableBytes { out in
+                            for y in 0..<F.rows {
+                                memcpy(out.baseAddress! + y * F.pitch, oldBase + (i * F.rows + y) * oldPitch, F.pitch)
+                            }
+                        }
+                        packedPrior = p
+                    }
+                    let ok = packed.withUnsafeMutableBytes { out -> Bool in
+                        if let packedPrior {
+                            return packedPrior.withUnsafeBytes { RetinaChroma.decode(input, dst: out.baseAddress!, prior: $0.baseAddress!) }
+                        }
+                        return RetinaChroma.decode(input, dst: out.baseAddress!)
+                    }
+                    guard ok else { throw VideoError.invalidFrame }
+                    packed.withUnsafeBytes { copy($0.baseAddress!, sourcePitch: F.pitch) }
+                    return
+                }
                 guard input.count > 1, let filter = StripFilter(rawValue: input[0]),
                     filter != .temporal || oldBase != nil
                 else { throw VideoError.invalidFrame }
@@ -1451,6 +2324,28 @@ public final class RetinaFastDecoder {
             if input[0] == RetinaPhoto.tag {
                 var packed = [UInt8](repeating: 0, count: F.stripBytes)
                 let ok = packed.withUnsafeMutableBytes { RetinaPhoto.decode(input, dst: $0.baseAddress!) }
+                guard ok else { throw VideoError.invalidFrame }
+                packed.withUnsafeBytes { copy($0.baseAddress!, sourcePitch: F.pitch) }
+                return
+            }
+            if input[0] == RetinaChroma.tag {
+                var packed = [UInt8](repeating: 0, count: F.stripBytes)
+                var packedPrior: [UInt8]? = nil
+                if input.count >= 2 && (input[1] & RetinaChroma.tileMaskedBit) != 0, let oldBase {
+                    var p = [UInt8](repeating: 0, count: F.stripBytes)
+                    p.withUnsafeMutableBytes { out in
+                        for y in 0..<F.rows {
+                            memcpy(out.baseAddress! + y * F.pitch, oldBase + (i * F.rows + y) * oldPitch, F.pitch)
+                        }
+                    }
+                    packedPrior = p
+                }
+                let ok = packed.withUnsafeMutableBytes { out -> Bool in
+                    if let packedPrior {
+                        return packedPrior.withUnsafeBytes { RetinaChroma.decode(input, dst: out.baseAddress!, prior: $0.baseAddress!) }
+                    }
+                    return RetinaChroma.decode(input, dst: out.baseAddress!)
+                }
                 guard ok else { throw VideoError.invalidFrame }
                 packed.withUnsafeBytes { copy($0.baseAddress!, sourcePitch: F.pitch) }
                 return

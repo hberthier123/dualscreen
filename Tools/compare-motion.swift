@@ -4,6 +4,7 @@ import Foundation
 import Media
 import Wire
 
+// Build and run instructions are in Reviews/retina-display-audit.md.
 // Both scenes contain the same marker and texture. Only camera motion changes.
 let width = 3840
 let height = 2160

@@ -558,3 +558,45 @@ long retina_photo_planes(const void *in, size_t size, size_t count, int coded, v
     emitted();
     return s == end ? (long)((size_t)(o - (uint8_t *)planes) / 4) : -3;
 }
+
+// 1 when `n` bytes (a multiple of 64) differ anywhere.
+static inline int tile_row_differs(const uint8_t *a, const uint8_t *b, size_t n) {
+#if defined(__ARM_NEON)
+    uint8x16_t acc = vdupq_n_u8(0);
+    for (size_t i = 0; i < n; i += 64) {
+        uint8x16_t x0 = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+        uint8x16_t x1 = veorq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16));
+        uint8x16_t x2 = veorq_u8(vld1q_u8(a + i + 32), vld1q_u8(b + i + 32));
+        uint8x16_t x3 = veorq_u8(vld1q_u8(a + i + 48), vld1q_u8(b + i + 48));
+        acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3)));
+    }
+    uint64x2_t wide = vreinterpretq_u64_u8(acc);
+    return (vgetq_lane_u64(wide, 0) | vgetq_lane_u64(wide, 1)) != 0;
+#elif defined(__AVX2__)
+    __m256i acc = _mm256_setzero_si256();
+    for (size_t i = 0; i < n; i += 64) {
+        __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + i)), _mm256_loadu_si256((const __m256i *)(b + i)));
+        __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + i + 32)), _mm256_loadu_si256((const __m256i *)(b + i + 32)));
+        acc = _mm256_or_si256(acc, _mm256_or_si256(x0, x1));
+    }
+    return !_mm256_testz_si256(acc, acc);
+#else
+    return memcmp(a, b, n) != 0;
+#endif
+}
+
+uint64_t retina_tiles_equal(const void *a, size_t pitch, const void *const *b_rows, ptrdiff_t b_offset, size_t rows,
+                            size_t tile, uint64_t candidates) {
+    uint64_t live = candidates;
+    const int blocks = tile >= 64 && tile % 64 == 0;
+    for (size_t y = 0; y < rows && live; y++) {
+        const uint8_t *ra = (const uint8_t *)a + y * pitch, *rb = (const uint8_t *)b_rows[y];
+        for (uint64_t rest = live; rest; rest &= rest - 1) {
+            const int c = __builtin_ctzll(rest);
+            // The offset is added per tile: with a negative one, row + offset alone would point before the row.
+            const uint8_t *ta = ra + (size_t)c * tile, *tb = rb + ((ptrdiff_t)((size_t)c * tile) + b_offset);
+            if (blocks ? tile_row_differs(ta, tb, tile) : memcmp(ta, tb, tile) != 0) live &= ~((uint64_t)1 << c);
+        }
+    }
+    return live;
+}

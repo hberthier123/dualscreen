@@ -2,6 +2,7 @@
     import AppKit
     import ApplicationServices
     import CoreGraphics
+    import Darwin
     import Foundation
     import ImageIO
     import Media
@@ -321,17 +322,26 @@
         }
     }
 
-    /// Pointer-shape changes within ~16 ms: polls NSCursor.currentSystem at 60 Hz on the main thread and fingerprints
-    /// it cheaply (hot spot, sizes, a 16x16 downscale into a preallocated buffer, FNV-1a); the PNG is encoded off the
-    /// main thread only when the fingerprint changes. Design and code: Gemini 4 Neon High (reviewed and adapted).
+    /// Pointer-shape changes within ~16 ms: checks the window server's cursor seed at 60 Hz on the main thread and
+    /// skips reading and fingerprinting `NSCursor.currentSystem` while the seed is unchanged, with a 1 s safety-net
+    /// recheck (or a full check every tick if the seed symbol is unavailable). When the fingerprint changes (hot spot,
+    /// sizes, 16x16 downscale into a preallocated buffer, FNV-1a), PNG encoding runs off the main thread.
     @MainActor public final class CursorShapeWatcher {
+        private typealias CursorSeedFunction = @convention(c) () -> Int32
+        private static let currentCursorSeed: CursorSeedFunction? = {
+            guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSCurrentCursorSeed") else { return nil }
+            return unsafeBitCast(symbol, to: CursorSeedFunction.self)
+        }()
         private static let dim = 16
         private static let byteCount = dim * dim * 4
+        private static let safetyNetInterval: TimeInterval = 1.0
         private let scratch: UnsafeMutableRawPointer
         private let context: CGContext
         private let encodeQueue = DispatchQueue(label: "DualScreen.CursorEncode", qos: .userInteractive)
         private let send: @Sendable (Double, Double, Data) -> Void
         private var lastHash: UInt64 = 0
+        private var lastSeed: Int32?
+        private var lastFullCheck: TimeInterval = -.infinity
         private var timer: Timer?
 
         public init(send: @escaping @Sendable (Double, Double, Data) -> Void) {
@@ -362,9 +372,18 @@
         }
 
         /// Forget the last shape so the next poll sends it again (a new viewer connected).
-        public func reset() { lastHash = 0 }
+        public func reset() {
+            lastHash = 0
+            lastSeed = nil
+            lastFullCheck = -.infinity
+        }
 
         private func poll() {
+            let now = ProcessInfo.processInfo.systemUptime
+            let seed = Self.currentCursorSeed?()
+            if let seed, seed == lastSeed, now - lastFullCheck < Self.safetyNetInterval { return }
+            lastSeed = seed
+            lastFullCheck = now
             let cursor = NSCursor.currentSystem ?? .arrow
             let size = cursor.image.size
             guard size.width >= 1, size.height >= 1, size.width <= 128, size.height <= 128 else { return }
