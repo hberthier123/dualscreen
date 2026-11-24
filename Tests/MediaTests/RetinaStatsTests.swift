@@ -152,6 +152,7 @@
             XCTAssertNil(RetinaHostReport(action: "retina.rgb10.v2.request"))
             XCTAssertNil(RetinaTicket(action: action))
             XCTAssertNil(RetinaHostReport.hudMode(action: action))
+            XCTAssertNil(RetinaHostReport.vsyncEnabled(action: action))
         }
 
         func testHostReportWithoutDisplayTimesAndAfterAStall() throws {
@@ -179,6 +180,17 @@
             XCTAssertNil(RetinaHostReport.hudMode(action: "retina.hud.3"))
             XCTAssertNil(RetinaHostReport.hudMode(action: "retina.hud.on"))
             XCTAssertNil(RetinaHostReport(action: RetinaHostReport.hudAction(1)))
+        }
+
+        func testVSyncSwitch() {
+            XCTAssertEqual(RetinaHostReport.vsyncEnabled(action: RetinaHostReport.vsyncAction(true)), true)
+            XCTAssertEqual(RetinaHostReport.vsyncEnabled(action: RetinaHostReport.vsyncAction(false)), false)
+            XCTAssertNil(RetinaHostReport.vsyncEnabled(action: "retina.vsync.2"))
+            XCTAssertNil(RetinaHostReport.vsyncEnabled(action: "retina.vsync.on"))
+            XCTAssertNil(RetinaHostReport.vsyncEnabled(action: "retina.vsync."))
+            XCTAssertNil(RetinaHostReport(action: RetinaHostReport.vsyncAction(true)))
+            XCTAssertNil(RetinaHostReport.hudMode(action: RetinaHostReport.vsyncAction(true)))
+            XCTAssertNil(RetinaHostReport.vsyncEnabled(action: RetinaHostReport.hudAction(1)))
         }
 
         func testDelayMeterPairsTheHalvesInEitherOrder() {

@@ -207,6 +207,8 @@ struct DualScreenApp: App {
         @AppStorage(RetinaQualityMode.defaultsKey) var qualityMode = RetinaQualityMode.smart422.rawValue
         /// Statistics overlay on the display (`SessionModel.applyHUD`).
         @AppStorage("retina.hud") var hud = 0
+        /// Tear-free presentation on the display (`SessionModel.applyVSync`).
+        @AppStorage("retina.vsync") var vsync = false
         @Environment(\.openSettings) private var openSettings
         var body: some View {
             Text(model.phase.title)
@@ -224,6 +226,13 @@ struct DualScreenApp: App {
                 Text("retina.depth.8").tag(8)
             }
             .onChange(of: bitDepth) { _, _ in model.applyRetinaDepth() }
+            Toggle("retina.vsync", isOn: Binding(
+                get: { vsync },
+                set: {
+                    vsync = $0
+                    model.applyVSync($0)
+                }
+            ))
             Picker("retina.hud", selection: $hud) {
                 Text("retina.hud.off").tag(0)
                 Text("retina.hud.compact").tag(1)

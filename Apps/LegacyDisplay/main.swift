@@ -77,6 +77,7 @@ final class CursorCoalescer: @unchecked Sendable {
     let status = NSTextField(labelWithString: ""), surface = FrameSurface(), discovery = Discovery()
     let action = NSButton()
     let maximum = NSButton(checkboxWithTitle: label("retina.quality"), target: nil, action: nil)
+    let vsync = NSButton(checkboxWithTitle: label("retina.vsync"), target: nil, action: nil)
     private var viewer: RetinaVideoViewer?, panel: RetinaPanel?, pictureScreen: NSScreen?
     private var remotePoint: CGPoint?
     private var remoteShape: (Double, Double, Data)?
@@ -128,10 +129,17 @@ final class CursorCoalescer: @unchecked Sendable {
         maximum.toolTip = label("retina.keys")
         maximum.target = self
         maximum.action = #selector(changeQuality)
+        vsync.state = (UserDefaults.standard.object(forKey: "present.vsync") as? Bool ?? false) ? .on : .off
+        vsync.toolTip = label("retina.vsync.help")
+        vsync.target = self
+        vsync.action = #selector(changeVSync)
         let controls = NSStackView(views: [hosts, address, port, action])
         controls.orientation = .horizontal
         controls.spacing = 8
-        let root = NSStackView(views: [controls, maximum, video, status])
+        let options = NSStackView(views: [maximum, vsync])
+        options.orientation = .horizontal
+        options.spacing = 16
+        let root = NSStackView(views: [controls, options, video, status])
         root.orientation = .vertical
         root.spacing = 10
         root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
@@ -232,6 +240,11 @@ final class CursorCoalescer: @unchecked Sendable {
     }
     @objc func selectDiscoveredHost() { address.stringValue = "" }
     @objc func changeQuality() { UserDefaults.standard.set(maximum.state == .on, forKey: "retina.maximum") }
+    @objc func changeVSync() {
+        UserDefaults.standard.set(vsync.state == .on, forKey: "present.vsync")
+        panel?.surface.applyPresentMode()
+        surface.applyPresentMode()
+    }
     @objc func toggle() {
         if endpoint != nil {
             // A click on Stop is the user's choice; automatic connection waits for the next Connect.
@@ -384,6 +397,11 @@ final class CursorCoalescer: @unchecked Sendable {
                         } else if let mode = RetinaHostReport.hudMode(action: action) {
                             RetinaPanel.hudMode = mode
                             self.panel?.showHUD()
+                        } else if let enabled = RetinaHostReport.vsyncEnabled(action: action) {
+                            UserDefaults.standard.set(enabled, forKey: "present.vsync")
+                            self.vsync.state = enabled ? .on : .off
+                            self.panel?.surface.applyPresentMode()
+                            self.surface.applyPresentMode()
                         }
                     }
                     if case .controlMessage(let action) = frame.message, self.requested,

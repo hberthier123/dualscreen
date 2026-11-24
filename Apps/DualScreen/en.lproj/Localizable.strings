@@ -125,6 +125,8 @@
 "retina.depth" = "Transmit color";
 "retina.depth.10" = "10-bit · lossless";
 "retina.depth.8" = "8-bit";
+"retina.vsync" = "VSync (tear-free)";
+"retina.vsync.help" = "Syncs frame presentation with the display refresh to prevent screen tearing (adds ~15–20 ms of latency).";
 "retina.mode" = "Picture quality";
 "retina.mode.smart422" = "Sharp Text · 4:2:2 Video";
 "retina.mode.smart420" = "Sharp Text · 4:2:0 Video";

@@ -125,6 +125,8 @@
 "retina.depth" = "Cor transmitida";
 "retina.depth.10" = "10 bits · sem perdas";
 "retina.depth.8" = "8 bits";
+"retina.vsync" = "VSync (sem rasgos)";
+"retina.vsync.help" = "Sincroniza a apresentação com a taxa de atualização do monitor para evitar rasgos na imagem (adiciona cerca de 15–20 ms de atraso).";
 "retina.mode" = "Qualidade de imagem";
 "retina.mode.smart422" = "Texto Nítido · Vídeo 4:2:2";
 "retina.mode.smart420" = "Texto Nítido · Vídeo 4:2:0";

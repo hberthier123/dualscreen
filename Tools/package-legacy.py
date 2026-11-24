@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(dir=root/".build") as work:
         shutil.copytree(language,resources/language.name)
     info=dict(CFBundleName="DualScreen Display",CFBundleDisplayName="DualScreen Legacy Display",
               CFBundleIdentifier="net.dualscreen.legacydisplay",CFBundleExecutable=exe.name,
-              CFBundlePackageType="APPL",CFBundleIconFile="DualScreen.icns",CFBundleVersion="45",CFBundleShortVersionString="0.11.6",
+              CFBundlePackageType="APPL",CFBundleIconFile="DualScreen.icns",CFBundleVersion="46",CFBundleShortVersionString="0.11.7",
               CFBundleDevelopmentRegion="en",LSMinimumSystemVersion="10.15.7",NSHighResolutionCapable=True,
               NSBonjourServices=["_dualscreen._udp"],NSLocalNetworkUsageDescription="Find and connect to the computer sharing its display.")
     (app/"Contents/Info.plist").write_bytes(plistlib.dumps(info))

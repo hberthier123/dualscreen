@@ -159,6 +159,17 @@ final class SessionModel: ObservableObject {
             guard hosting, peerAcceptsStats else { return }
             link?.send(.controlMessage(action: RetinaHostReport.hudAction(UserDefaults.standard.integer(forKey: "retina.hud"))))
         }
+        func applyVSync(_ enabled: Bool? = nil) {
+            let wanted = enabled ?? UserDefaults.standard.bool(forKey: "retina.vsync")
+            if hosting {
+                guard peerAcceptsStats else { return }
+                link?.send(.controlMessage(action: RetinaHostReport.vsyncAction(wanted)))
+            } else {
+                UserDefaults.standard.set(wanted, forKey: "present.vsync")
+                retinaPanel?.surface.applyPresentMode()
+                surface.applyPresentMode()
+            }
+        }
         static var wantsPhotoRank: Bool { UserDefaults.standard.object(forKey: "retina.photoRank") as? Bool ?? true }
         private var depthSwitch: Task<Void, Never>?
         /// Capture → channel hand-off that survives a live depth switch (the capture closure outlives the channel).
@@ -500,9 +511,15 @@ final class SessionModel: ObservableObject {
                 peerAcceptsStats = true
                 // A choice made on this Mac applies from the start of a session; otherwise the display keeps its own.
                 if UserDefaults.standard.object(forKey: "retina.hud") != nil { applyHUD() }
+                if UserDefaults.standard.object(forKey: "retina.vsync") != nil { applyVSync() }
             case .controlMessage(let action) where !hosting && wantsRetina && RetinaHostReport.hudMode(action: action) != nil:
                 RetinaPanel.hudMode = RetinaHostReport.hudMode(action: action) ?? 0
                 retinaPanel?.showHUD()
+            case .controlMessage(let action) where !hosting && wantsRetina && RetinaHostReport.vsyncEnabled(action: action) != nil:
+                let enabled = RetinaHostReport.vsyncEnabled(action: action) ?? false
+                UserDefaults.standard.set(enabled, forKey: "present.vsync")
+                retinaPanel?.surface.applyPresentMode()
+                surface.applyPresentMode()
             case .controlMessage(let action) where !hosting && wantsRetina && action.hasPrefix(RetinaHostReport.capability + " "):
                 if let report = RetinaHostReport(action: action) { retinaPanel?.host(report) }
             case .controlMessage(RetinaTicket.request) where hosting:

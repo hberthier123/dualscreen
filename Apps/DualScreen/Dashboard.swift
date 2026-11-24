@@ -288,6 +288,7 @@ struct Preferences: View {
     @AppStorage("retina.bitDepth") var bitDepth = 10
     @AppStorage(RetinaQualityMode.defaultsKey) var qualityMode = RetinaQualityMode.smart422.rawValue
     @AppStorage("retina.hud") var hud = 0
+    @AppStorage("retina.vsync") var vsync = false
     #endif
     @AppStorage("uhd") var uhd = false
     @AppStorage("mirror") var mirror = false
@@ -331,6 +332,14 @@ struct Preferences: View {
                         Text("retina.depth.8").tag(8)
                     }
                     .onChange(of: bitDepth) { _, _ in model.applyRetinaDepth() }
+                    Toggle("retina.vsync", isOn: Binding(
+                        get: { vsync },
+                        set: {
+                            vsync = $0
+                            model.applyVSync($0)
+                        }
+                    ))
+                    .help(Text("retina.vsync.help"))
                     Toggle("cable.uhd", isOn: $uhd)
                     Toggle("mirror", isOn: $mirror)
                     Toggle("low.power", isOn: $lowPower)

@@ -8,10 +8,11 @@
     /// delay of a frame and not only the display's half. Every value is a duration measured on one Mac: the two
     /// clocks are never compared.
     public struct RetinaHostReport: Codable, Equatable {
-        /// A display that announces this understands the reports and the overlay switch (`hudAction`).
+        /// A display that announces this understands the reports, the overlay switch (`hudAction`), and the vsync switch (`vsyncAction`).
         public static let capability = "retina.stats.v1"
         private static let prefix = capability + " "
         private static let hudPrefix = "retina.hud."
+        private static let vsyncPrefix = "retina.vsync."
         /// Captures handed to the channel, replaced by a newer capture before encoding (dropped), encoded, found
         /// unchanged, and frames sent, with their bytes.
         public var captured = 0, superseded = 0, encoded = 0, unchanged = 0, sent = 0, bytes = 0
@@ -74,6 +75,16 @@
             guard action.hasPrefix(hudPrefix), let mode = Int(action.dropFirst(hudPrefix.count)), (0...2).contains(mode)
             else { return nil }
             return mode
+        }
+        /// Host to display: tear-free presentation off (false) or on (true).
+        public static func vsyncAction(_ enabled: Bool) -> String { vsyncPrefix + (enabled ? "1" : "0") }
+        public static func vsyncEnabled(action: String) -> Bool? {
+            guard action.hasPrefix(vsyncPrefix) else { return nil }
+            switch action.dropFirst(vsyncPrefix.count) {
+            case "1": return true
+            case "0": return false
+            default: return nil
+            }
         }
     }
 
