@@ -102,6 +102,10 @@ struct Dashboard: View {
             }
             #if os(macOS)
                 if host && model.isConnected {
+                    if model.peerSupportsBrightness {
+                        DisplayBrightnessControl(model: model)
+                    }
+                    RemoteDisplayProfileControl(model: model)
                     Toggle("reverse.control", isOn: $controlPad)
                     if controlPad {
                         InputSurface { model.link?.send($0) }.frame(height: 70).background(
@@ -278,6 +282,98 @@ private struct MonitorDiagram: View {
     }
 }
 
+#if os(macOS)
+    struct RemoteDisplayProfileControl: View {
+        @ObservedObject var model: SessionModel
+
+        private var value: Text {
+            guard model.isConnected else { return Text("retina.profile.disconnected") }
+            if model.pendingProfile != nil { return Text("retina.profile.applying") }
+            guard let state = model.peerProfiles, !state.displayID.isEmpty else { return Text("retina.profile.unavailable") }
+            if state.isDefault { return Text("retina.profile.default") }
+            if let current = state.profiles.first(where: { $0.id == state.currentID }) { return Text(verbatim: current.name) }
+            return Text("retina.profile.select")
+        }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("retina.profile").font(.caption).foregroundStyle(.secondary)
+                Menu {
+                    if let state = model.peerProfiles {
+                        Button { model.setRemoteProfile(nil, displayID: state.displayID) } label: {
+                            if state.isDefault { Label("retina.profile.default", systemImage: "checkmark") }
+                            else { Text("retina.profile.default") }
+                        }
+                        if !state.profiles.isEmpty { Divider() }
+                        ForEach(state.profiles) { profile in
+                            Button { model.setRemoteProfile(profile.id, displayID: state.displayID) } label: {
+                                if !state.isDefault && profile.id == state.currentID {
+                                    Label { Text(verbatim: profile.name) } icon: { Image(systemName: "checkmark") }
+                                } else {
+                                    Text(verbatim: profile.name)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    value.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .disabled(!model.isConnected || model.peerProfiles?.displayID.isEmpty != false || model.pendingProfile != nil)
+                .accessibilityLabel(Text("retina.profile"))
+                .accessibilityValue(value)
+                if let error = model.profileError {
+                    Text(verbatim: error).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .onAppear { model.requestRemoteProfiles() }
+        }
+    }
+
+    struct DisplayBrightnessControl: View {
+        @ObservedObject var model: SessionModel
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("retina.brightness", systemImage: "sun.max.fill")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text("\(Int((model.peerBrightness * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        model.stepRemoteBrightness(by: -0.1)
+                    } label: {
+                        Image(systemName: "sun.min")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("retina.brightness.down"))
+                    Slider(
+                        value: Binding(
+                            get: { max(DisplayBrightness.minimumInteractive, model.peerBrightness) },
+                            set: { model.setRemoteBrightness($0) }
+                        ),
+                        in: DisplayBrightness.minimumInteractive...1.0,
+                        onEditingChanged: { editing in
+                            if !editing { model.setRemoteBrightness(model.peerBrightness, immediate: true) }
+                        }
+                    )
+                    Button {
+                        model.stepRemoteBrightness(by: 0.1)
+                    } label: {
+                        Image(systemName: "sun.max")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("retina.brightness.up"))
+                }
+            }
+        }
+    }
+#endif
+
 struct Preferences: View {
     @ObservedObject var model: SessionModel
     @AppStorage("allowInput") var allowInput = false
@@ -316,6 +412,12 @@ struct Preferences: View {
                         }
                     }
                 }
+                if model.hosting {
+                    Section("remote.display") {
+                        if model.peerSupportsBrightness { DisplayBrightnessControl(model: model) }
+                        RemoteDisplayProfileControl(model: model)
+                    }
+                }
                 Section("next.session") {
                     Toggle("retina.quality", isOn: $maximumQuality).help(Text("retina.keys"))
                     Picker("retina.mode", selection: $qualityMode) {
@@ -342,7 +444,9 @@ struct Preferences: View {
                     .help(Text("retina.vsync.help"))
                     Toggle("cable.uhd", isOn: $uhd)
                     Toggle("mirror", isOn: $mirror)
-                    Toggle("low.power", isOn: $lowPower)
+                        .disabled(model.native5KActive)
+                    if model.native5KActive { Text("retina.extendedOnly").font(.caption) }
+                    NextSessionControls()
                     Toggle("sync.display.power", isOn: $syncDisplayPower)
                     Toggle("sound", isOn: $sound)
                 }

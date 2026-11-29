@@ -25,6 +25,25 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(gate.commitment, known)
     }
 
+    func testDiscoveryReturnAddressChallenge() throws {
+        let start = DispatchTime.now()
+        var challenge = ReturnAddressChallenge(now: start)
+        let nonce = try MessageEnvelope(sequence: 0, timestamp: 0, message: .joinNonce(nonce: Data(repeating: 9, count: 32))).encoded()
+        let request = Data([4]) + nonce
+        XCTAssertEqual(challenge.evaluate(Data([0]), now: start), .reject)
+        guard case .reply(let reply) = challenge.evaluate(request, now: start) else { return XCTFail("Expected challenge") }
+        XCTAssertLessThan(reply.count, request.count)
+        let proof = Data([6]) + reply.dropFirst()
+        XCTAssertEqual(challenge.evaluate(proof, now: start), .admit)
+        XCTAssertEqual(challenge.evaluate(proof, now: start + 2), .reject)
+        var another = ReturnAddressChallenge(now: start)
+        for _ in 0..<4 {
+            guard case .reply = another.evaluate(request, now: start) else { return XCTFail("Retry failed") }
+        }
+        XCTAssertEqual(another.evaluate(proof, now: start), .reject)
+        XCTAssertEqual(another.evaluate(request, now: start), .reject)
+    }
+
     func testLegacyAndModernEpochKeysMatch() {
         let key = SymmetricKey(size: .bits256)
         let info = Data([0, 0, 0, 0, 0, 0, 0, 27])
@@ -51,6 +70,15 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(try receive.open(first), data)
         XCTAssertThrowsError(try receive.open(first))
         XCTAssertThrowsError(try send.open(first))
+
+        // sealPacket packs [outerType][seq][ciphertext][tag] with innerType prepended to plaintext.
+        let payload = Data([10, 20, 30, 40])
+        let packed = try send.sealPacket(outerType: 3, innerType: 9, body: payload)
+        XCTAssertEqual(packed.first, 3)
+        XCTAssertEqual(try receive.open(Data(packed.dropFirst())), Data([9]) + payload)
+        let emptyPacked = try send.sealPacket(outerType: 3, innerType: 7, body: Data())
+        XCTAssertEqual(emptyPacked.first, 3)
+        XCTAssertEqual(try receive.open(Data(emptyPacked.dropFirst())), Data([7]))
     }
 
     func testUnknownRecordDoesNotPoisonFollowingMessage() throws {
@@ -90,5 +118,27 @@ final class TransportTests: XCTestCase {
         }
         XCTAssertGreaterThan(packets, 20)
         XCTAssertEqual(received, [record])
+    }
+
+    func testTheLinkTimerIsFastOnlyWhileSomethingMoves() {
+        var pace = LinkPace()
+        XCTAssertEqual(pace.interval, LinkPace.busy, "fast until the link is established")
+        XCTAssertNil(pace.next(now: 0, established: false, waiting: 0))
+        // Established with nothing moving: 60 Hz.
+        XCTAssertEqual(pace.next(now: 1, established: true, waiting: 0), LinkPace.idle)
+        XCTAssertNil(pace.next(now: 1.01, established: true, waiting: 0), "no rescheduling while the rate is right")
+        // The pointer moves: 240 Hz at once, and for a quarter of a second after it last moved.
+        pace.moved(at: 2)
+        XCTAssertEqual(pace.next(now: 2, established: true, waiting: 0), LinkPace.busy)
+        pace.moved(at: 2.5)
+        XCTAssertNil(pace.next(now: 2.5 + LinkPace.hold - 0.001, established: true, waiting: 0))
+        XCTAssertEqual(pace.next(now: 2.5 + LinkPace.hold, established: true, waiting: 0), LinkPace.idle)
+        // Reliable data waiting for its acknowledgement: fast, so that a retransmission is on time.
+        XCTAssertEqual(pace.next(now: 5, established: true, waiting: 1), LinkPace.busy)
+        XCTAssertNil(pace.next(now: 5.1, established: true, waiting: 3))
+        XCTAssertEqual(pace.next(now: 5.2, established: true, waiting: 0), LinkPace.idle)
+        // Both rates are multiples of the display's 60 Hz: the pointer shown at each refresh has one age.
+        XCTAssertEqual((1 / LinkPace.busy / 60).rounded(), 1 / LinkPace.busy / 60, accuracy: 1e-9)
+        XCTAssertEqual((1 / LinkPace.idle / 60).rounded(), 1 / LinkPace.idle / 60, accuracy: 1e-9)
     }
 }

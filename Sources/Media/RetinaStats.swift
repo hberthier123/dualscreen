@@ -1,6 +1,7 @@
 #if os(macOS)
     import CoreGraphics
     import CoreText
+    import CoreVideo
     import Foundation
     import Metal
 
@@ -13,6 +14,7 @@
         private static let prefix = capability + " "
         private static let hudPrefix = "retina.hud."
         private static let vsyncPrefix = "retina.vsync."
+        private static let brightnessPrefix = "retina.brightness.state."
         /// Captures handed to the channel, replaced by a newer capture before encoding (dropped), encoded, found
         /// unchanged, and frames sent, with their bytes.
         public var captured = 0, superseded = 0, encoded = 0, unchanged = 0, sent = 0, bytes = 0
@@ -25,12 +27,17 @@
         /// Per sent frame, or empty when the capture carries no display time: microseconds between that display
         /// time and the delivery. Negative when macOS hands the frame over before the vsync it is meant for.
         public var lead = [Int]()
+        public var quality: RetinaQualityMode?
+        public var chromaStrips: Int?
         enum CodingKeys: String, CodingKey {
+            case quality, chromaStrips
             case captured = "c", superseded = "x", encoded = "e", unchanged = "u", sent = "s", bytes = "b"
             case wait = "w", encode = "enc", queued = "q", ack = "a", numbers = "n", host = "h", lead = "l"
         }
         public init() {}
-        public init(_ stats: RetinaPipelineStats) {
+        public init(_ stats: RetinaPipelineStats, quality: RetinaQualityMode? = nil) {
+            self.quality = quality
+            if quality != nil { chromaStrips = stats.chromaStrips }
             func median(_ v: [Double]) -> Int {
                 guard !v.isEmpty else { return -1 }
                 return Int((v.sorted()[(v.count - 1) / 2] * 1000).rounded())
@@ -85,6 +92,17 @@
             case "0": return false
             default: return nil
             }
+        }
+        /// Display to host: remote backlight control is available and its current level is `level` (0...1).
+        public static func brightnessStateAction(_ level: Double) -> String {
+            let clamped = DisplayBrightness.clamp(level)
+            return brightnessPrefix + String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), clamped)
+        }
+        public static func brightnessState(action: String) -> Double? {
+            guard action.hasPrefix(brightnessPrefix) else { return nil }
+            let raw = action.dropFirst(brightnessPrefix.count)
+            guard !raw.isEmpty, let value = Double(raw), value.isFinite, (0.0...1.0).contains(value) else { return nil }
+            return value
         }
     }
 
@@ -142,6 +160,38 @@
         }
     }
 
+    /// Responsive sliding-window FPS estimator for the viewer HUD (macOS 10.15+ safe).
+    /// Measures active motion bursts over a 0.6 s window so ramp-up reflects real cadence within ~200 ms instead of
+    /// lagging through a coarse 1.0 s counter bucket.
+    public struct RetinaFPSMeter {
+        private var times = [Double]()
+        public init() {}
+        public mutating func reset() { times.removeAll(keepingCapacity: true) }
+        public mutating func record(at now: Double) {
+            times.append(now)
+            prune(now)
+        }
+        public mutating func fps(at now: Double) -> Double {
+            prune(now)
+            guard let newest = times.last, now - newest <= 0.35 else { return 0.0 }
+            var start = times.count - 1
+            while start > 0 && (times[start] - times[start - 1]) <= 0.10 {
+                start -= 1
+            }
+            let burstCount = times.count - start
+            if burstCount >= 4 {
+                let span = newest - times[start]
+                if span >= 0.04 {
+                    return min(60.0, Double(burstCount - 1) / span)
+                }
+            }
+            return Double(times.count) / 0.6
+        }
+        private mutating func prune(_ now: Double) {
+            times.removeAll { now - $0 > 0.6 }
+        }
+    }
+
     /// One second of the display's own numbers plus what the host reported, and the overlay's text for them.
     /// A whole delay runs from macOS handing the capture to the host until the frame is on the display's panel; the
     /// time the first bytes of a frame spend on the cable between the two halves (well under a millisecond) is in
@@ -149,6 +199,8 @@
     public struct RetinaHUDContent {
         /// Length of the interval in seconds; frames received and frames confirmed on the panel in it; bytes received.
         public var elapsed = 1.0, received = 0, shown = 0, payload = 0
+        /// Optional responsive FPS estimate for the HUD headline (nil falls back to `shown / elapsed`).
+        public var displayFPS: Double? = nil
         /// Per frame, milliseconds: header received to the panel, and its parts (reading the frame off the link,
         /// decoding it, and from decoded to the panel).
         public var displayMs = [Double](), receiveMs = [Double](), decodeMs = [Double](), showMs = [Double]()
@@ -157,7 +209,8 @@
         /// The host's latest report if it is recent, and whether this host has ever sent one (an older host never does).
         public var report: RetinaHostReport?, hostReports = false
         /// Link and picture format, shown as they are.
-        public var route = "", format = ""
+        public var route = "", format = "", resolution = ""
+        public var viewerDrops: Int?
         public init() {}
         private static func mid(_ values: [Double], _ p: Double = 0.5) -> Double? {
             guard !values.isEmpty else { return nil }
@@ -183,7 +236,8 @@
                 let expected = report.captured - report.unchanged, missing = expected - shown
                 tone = missing <= max(2, expected * 7 / 100) ? .good : (missing <= max(3, expected / 5) ? .warn : .bad)
             }
-            var headline = [RetinaHUD.Span(String(format: "%.0f fps", Double(shown) / max(0.001, elapsed)), tone), RetinaHUD.Span("   ")]
+            let shownFPS = displayFPS ?? (Double(shown) / max(0.001, elapsed))
+            var headline = [RetinaHUD.Span(String(format: "%.0f fps", shownFPS), tone), RetinaHUD.Span("   ")]
             var lines = [RetinaHUD.Line]()
             if let p50 = mid(totals, 0.5) {
                 headline.append(.init(text(p50, "%.1f") + " ms", p50 <= 20 ? .good : (p50 <= 33 ? .warn : .bad)))
@@ -209,6 +263,11 @@
                                                                String(report.superseded)]), .dim)]))
             } else {
                 lines.append(.init([.init(label("hud.frames.display", [String(received), String(shown)]), .dim)]))
+            }
+            if let viewerDrops { lines.append(.init([.init(label("hud.viewerDrops", [String(viewerDrops)]), .dim)])) }
+            if !resolution.isEmpty { lines.append(.init([.init(resolution, .dim)])) }
+            if let quality = report?.quality, let chroma = report?.chromaStrips {
+                lines.append(.init([.init(label("hud.chroma", [label("retina.mode." + quality.rawValue, []), String(chroma)]), .dim)]))
             }
             let link = label("hud.link", [text(received > 0 ? Double(payload) / Double(received) / 1e6 : nil, "%.2f"),
                                           text(Double(payload) * 8e-6 / max(0.001, elapsed), "%.0f")])
@@ -260,7 +319,18 @@
             return placed
         }
         /// Which corner of the picture the box sits in (the top corners leave room for the host's menu bar).
-        public var corner = Corner.topLeft
+        private var placement = Corner.topLeft
+        public var corner: Corner {
+            get { lock.lock(); defer { lock.unlock() }; return placement }
+            set {
+                lock.lock()
+                let changed = placement != newValue && texture != nil
+                placement = newValue
+                if changed { placed &+= 1 }
+                lock.unlock()
+                if changed { DispatchQueue.main.async { self.onChange?() } }
+            }
+        }
         /// Called on the main queue when a different box (or none) is in place, for a redraw while no frame arrives.
         public var onChange: (() -> Void)?
         public init(device: MTLDevice) { self.device = device }
@@ -289,7 +359,7 @@
             let current = mine == serial
             if current {
                 texture = made
-                placed = mine
+                placed &+= 1
             }
             lock.unlock()
             if current { DispatchQueue.main.async { self.onChange?() } }
@@ -297,7 +367,7 @@
         /// Bitmask of 64-row strips of a native 5K `target` that the overlay currently covers (0 when hidden).
         public func stripMask(for target: MTLTexture) -> UInt64 {
             lock.lock()
-            let box = texture, scale = self.scale
+            let box = texture, scale = self.scale, corner = placement
             lock.unlock()
             guard let box, box.pixelFormat == target.pixelFormat else { return 0 }
             let width = min(box.width, target.width), height = min(box.height, target.height)
@@ -316,7 +386,7 @@
         /// `generation` this frame now shows (-1: the box could not be drawn into this frame).
         @discardableResult public func encode(to target: MTLTexture, in command: MTLCommandBuffer) -> Int {
             lock.lock()
-            let box = texture, text = lines, scale = self.scale, drawn = placed
+            let box = texture, text = lines, scale = self.scale, drawn = placed, corner = placement
             lock.unlock()
             guard let box else { return drawn }
             guard box.pixelFormat == target.pixelFormat else {
@@ -415,6 +485,164 @@
                 }
                 return wide(0) | (wide(8) << 10) | (wide(16) << 20) | 0xC000_0000
             }
+        }
+    }
+
+    /// Tracks hardware display VBlank timing via `CVDisplayLink` so the viewer can report phase margin in
+    /// pipelined socket ACKs and latch VSync (`present.vsync = 1`) at minimum latency without idle wakeups.
+    public final class RetinaVBlankClock: @unchecked Sendable {
+        public static let shared = RetinaVBlankClock()
+        private static let idleTimeoutNs: UInt64 = 1_500_000_000
+        private static let timebase: mach_timebase_info_data_t = {
+            var info = mach_timebase_info_data_t()
+            mach_timebase_info(&info)
+            return info
+        }()
+        private var lock = os_unfair_lock_s()
+        private var link: CVDisplayLink?
+        private var displayID: CGDirectDisplayID = 0
+        private var running = false
+        private var lastActivityNs: UInt64 = 0
+        private var nextVBlankNs: UInt64 = 0
+        private var periodNs: UInt64 = 16_666_667
+        private var observers: [UUID: () -> Void] = [:]
+
+        public init() {}
+        deinit { stop() }
+
+        public static func nowNs() -> UInt64 {
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        }
+
+        private static func hostTicksToNs(_ ticks: UInt64) -> UInt64 {
+            let num = UInt64(timebase.numer), den = UInt64(timebase.denom)
+            guard den > 0 else { return ticks }
+            if num == den { return ticks }
+            let product = ticks.multipliedFullWidth(by: num)
+            guard product.high < den else { return nowNs() }
+            return den.dividingFullWidth(product).quotient
+        }
+
+        public func noteActivity(displayID: CGDirectDisplayID = CGMainDisplayID()) {
+            let now = Self.nowNs()
+            var startLink: CVDisplayLink?
+            os_unfair_lock_lock(&lock)
+            lastActivityNs = now
+            if self.displayID != displayID || link == nil {
+                if let existing = link {
+                    if running { CVDisplayLinkStop(existing) }
+                    link = nil
+                    running = false
+                }
+                self.displayID = displayID
+                var created: CVDisplayLink?
+                if CVDisplayLinkCreateWithCGDisplay(displayID, &created) == kCVReturnSuccess, let created {
+                    let nominal = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(created)
+                    if (nominal.flags & Int32(CVTimeFlags.isIndefinite.rawValue)) == 0, nominal.timeScale > 0, nominal.timeValue > 0 {
+                        periodNs = UInt64((Double(nominal.timeValue) / Double(nominal.timeScale)) * 1_000_000_000.0)
+                    } else {
+                        periodNs = 16_666_667
+                    }
+                    CVDisplayLinkSetOutputHandler(created) { [weak self] link, _, outputTime, _, _ in
+                        self?.tick(link: link, outputTime: outputTime.pointee)
+                        return kCVReturnSuccess
+                    }
+                    link = created
+                }
+            }
+            if let current = link, !running {
+                startLink = current
+                running = true
+            }
+            os_unfair_lock_unlock(&lock)
+            if let startLink {
+                if CVDisplayLinkStart(startLink) != kCVReturnSuccess {
+                    os_unfair_lock_lock(&lock)
+                    running = false
+                    os_unfair_lock_unlock(&lock)
+                }
+            }
+        }
+
+        public func stop() {
+            var toStop: CVDisplayLink?
+            os_unfair_lock_lock(&lock)
+            if let existing = link, running {
+                toStop = existing
+                running = false
+            }
+            link = nil
+            displayID = 0
+            observers.removeAll()
+            os_unfair_lock_unlock(&lock)
+            if let toStop { CVDisplayLinkStop(toStop) }
+        }
+
+        @discardableResult
+        public func addObserver(_ handler: @escaping () -> Void) -> UUID {
+            let id = UUID()
+            os_unfair_lock_lock(&lock)
+            observers[id] = handler
+            os_unfair_lock_unlock(&lock)
+            return id
+        }
+
+        public func removeObserver(_ id: UUID) {
+            os_unfair_lock_lock(&lock)
+            observers.removeValue(forKey: id)
+            os_unfair_lock_unlock(&lock)
+        }
+
+        private func tick(link: CVDisplayLink, outputTime: CVTimeStamp) {
+            let now = Self.nowNs()
+            let period = outputTime.videoRefreshPeriod > 0 && outputTime.videoTimeScale > 0
+                ? UInt64((Double(outputTime.videoRefreshPeriod) / Double(outputTime.videoTimeScale)) * 1_000_000_000.0)
+                : 0
+            let vblankNs: UInt64 = (UInt64(outputTime.flags) & UInt64(CVTimeStampFlags.hostTimeValid.rawValue)) != 0
+                ? Self.hostTicksToNs(outputTime.hostTime)
+                : now &+ (period > 0 ? period : periodNs)
+            var shouldStop = false
+            var callbacks: [() -> Void] = []
+            os_unfair_lock_lock(&lock)
+            if period > 0 { periodNs = period }
+            nextVBlankNs = vblankNs
+            if now &- lastActivityNs >= Self.idleTimeoutNs, self.link === link, running {
+                running = false
+                shouldStop = true
+            } else if !observers.isEmpty {
+                callbacks = Array(observers.values)
+            }
+            os_unfair_lock_unlock(&lock)
+            for cb in callbacks { cb() }
+            if shouldStop { CVDisplayLinkStop(link) }
+        }
+
+        /// Microseconds remaining until the next predicted hardware VBlank (`0` before the display link has ticked).
+        public func vblankMarginMicroseconds(at now: UInt64 = nowNs()) -> UInt16 {
+            os_unfair_lock_lock(&lock)
+            let target = nextVBlankNs
+            let period = max(UInt64(1_000_000), periodNs)
+            let idle = now &- lastActivityNs > Self.idleTimeoutNs && !running
+            os_unfair_lock_unlock(&lock)
+            guard target > 0, !idle else { return 0 }
+            let next: UInt64
+            if target > now {
+                next = target
+            } else {
+                let elapsed = now &- target
+                let steps = elapsed / period &+ 1
+                next = target &+ steps &* period
+            }
+            let us = (next &- now) / 1000
+            return UInt16(min(UInt64(UInt16.max), us))
+        }
+
+        /// Nominal refresh interval in nanoseconds (defaults to 60 Hz = 16,666,667 ns).
+        public var refreshPeriodNs: UInt64 {
+            os_unfair_lock_lock(&lock)
+            let p = periodNs
+            os_unfair_lock_unlock(&lock)
+            return p
         }
     }
 #endif

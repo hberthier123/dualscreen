@@ -15,7 +15,7 @@
             .init([.init("atraso   p50 12.4 · p95 15.1 · máx 22.0 ms")]),
             .init([.init("Mac      5.9 ms   fila 0.2 · codificar 5.5 · espera do link 0.2")]),
             .init([.init("tela     6.5 ms   receber 1.1 · decodificar 2.4 · mostrar 3.0")]),
-            .init([.init("quadros  capturados 60 · enviados 58 · mostrados 58 · descartados 2", .dim)]),
+            .init([.init("quadros  capturados 60 · enviados 58 · mostrados 58 · substituídos no host 2", .dim)]),
             .init([.init("2.10 MB por quadro · 978 Mbit/s · Ethernet / Thunderbolt · GPU · RGB10 · Display P3", .dim)]),
             .init([.init("na tela a +0.9 ms do vsync do próprio Mac", .dim)]),
         ]
@@ -77,9 +77,21 @@
                 XCTAssertTrue(flat(lines[6]).contains("+0.9"), flat(lines[6]))
             }
             XCTAssertEqual(flat(busySecond().lines(try labels("pt-BR"))[4]),
-                           "quadros  capturados 60 · enviados 58 · mostrados 58 · descartados 1")
+                           "quadros  capturados 60 · enviados 58 · mostrados 58 · substituídos no host 1")
             XCTAssertEqual(busySecond().logSuffix,
                            " | delay ms p50 12.4 p95 12.9 max 12.9 (n=58) | mac ms p50 5.9 | display ms p50 6.5 | after mac vsync ms p50 +0.9")
+        }
+
+        func testDetailedOverlayReportsViewerDropsResolutionAndNegotiatedChroma() throws {
+            var content = busySecond()
+            content.report?.quality = .smart422
+            content.report?.chromaStrips = 9
+            content.viewerDrops = 3
+            content.resolution = "5120 × 2880 → 2560 × 1440"
+            let lines = content.lines(try labels("pt-BR")).map(flat)
+            XCTAssertTrue(lines.contains("Descartados na tela 3"))
+            XCTAssertTrue(lines.contains(content.resolution))
+            XCTAssertTrue(lines.contains { $0.contains("4:2:2") && $0.contains("subamostragem 9") })
         }
 
         func testOverlayTextColoursLossAndLongDelays() throws {
@@ -153,6 +165,7 @@
             XCTAssertNil(RetinaTicket(action: action))
             XCTAssertNil(RetinaHostReport.hudMode(action: action))
             XCTAssertNil(RetinaHostReport.vsyncEnabled(action: action))
+            XCTAssertNil(RetinaHostReport.brightnessState(action: action))
         }
 
         func testHostReportWithoutDisplayTimesAndAfterAStall() throws {
@@ -191,6 +204,31 @@
             XCTAssertNil(RetinaHostReport(action: RetinaHostReport.vsyncAction(true)))
             XCTAssertNil(RetinaHostReport.hudMode(action: RetinaHostReport.vsyncAction(true)))
             XCTAssertNil(RetinaHostReport.vsyncEnabled(action: RetinaHostReport.hudAction(1)))
+        }
+
+        func testBrightnessStateAndClamp() {
+            XCTAssertEqual(DisplayBrightness.clamp(-0.5), 0.0)
+            XCTAssertEqual(DisplayBrightness.clamp(1.7), 1.0)
+            XCTAssertEqual(DisplayBrightness.clamp(0.42), 0.42)
+            XCTAssertEqual(DisplayBrightness.clamp(.nan), 0.5)
+            XCTAssertEqual(DisplayBrightness.clamp(.infinity), 0.5)
+            XCTAssertEqual(DisplayBrightness.clamp(-.infinity), 0.5)
+
+            let full = RetinaHostReport.brightnessStateAction(1.0)
+            let mid = RetinaHostReport.brightnessStateAction(0.625)
+            let clamped = RetinaHostReport.brightnessStateAction(2.5)
+            XCTAssertEqual(RetinaHostReport.brightnessState(action: full) ?? -1, 1.0, accuracy: 0.0001)
+            XCTAssertEqual(RetinaHostReport.brightnessState(action: mid) ?? -1, 0.625, accuracy: 0.0001)
+            XCTAssertEqual(RetinaHostReport.brightnessState(action: clamped) ?? -1, 1.0, accuracy: 0.0001)
+            XCTAssertEqual(RetinaHostReport.brightnessState(action: RetinaHostReport.brightnessStateAction(-0.2)) ?? -1, 0.0, accuracy: 0.0001)
+            XCTAssertNil(RetinaHostReport.brightnessState(action: "retina.brightness.state."))
+            XCTAssertNil(RetinaHostReport.brightnessState(action: "retina.brightness.state.1.5"))
+            XCTAssertNil(RetinaHostReport.brightnessState(action: "retina.brightness.state.-0.1"))
+            XCTAssertNil(RetinaHostReport.brightnessState(action: "retina.brightness.state.nan"))
+            XCTAssertNil(RetinaHostReport.brightnessState(action: "retina.brightness.state.high"))
+            XCTAssertNil(RetinaHostReport(action: mid))
+            XCTAssertNil(RetinaHostReport.hudMode(action: mid))
+            XCTAssertNil(RetinaHostReport.vsyncEnabled(action: mid))
         }
 
         func testDelayMeterPairsTheHalvesInEitherOrder() {
@@ -379,7 +417,7 @@
                     if shown.isEmpty { first.fulfill() }
                     shown.append(timing.number)
                     meter.shown(number: timing.number, displayMs: (now - timing.header) * 1000, now: now)
-                }, failure: { _ in })
+                }, failure: { error in XCTFail("TLS viewer: " + error.localizedDescription) })
             defer { viewer.stop() }
             // The capture's display time, as ScreenCaptureKit stamps it: here 11 ms after the delivery.
             host.offer(sources[0], shown: CACurrentMediaTime() + 0.011)
@@ -410,10 +448,49 @@
                 // Delivered about 11 ms before the display time it was offered with.
                 XCTAssertEqual(try XCTUnwrap(delay.lead), -11, accuracy: 1)
             }
+            _ = try XCTUnwrap(paired.first, "No TLS frame reached the viewer")
             let totals = paired.map(\.total).sorted()
             print(String(format: "Stats over loopback: %d frames paired, delay p50 %.1f ms (host %.1f + display %.1f)",
                          paired.count, totals[totals.count / 2], paired.map(\.host).sorted()[paired.count / 2],
                          paired.map(\.display).sorted()[paired.count / 2]))
+        }
+
+        func testFPSMeterRampsQuicklyAndStaysHonest() throws {
+            var meter = RetinaFPSMeter()
+            XCTAssertEqual(meter.fps(at: 10.0), 0.0, accuracy: 0.01)
+
+            // 60 fps burst starting 200 ms ago after idle -> ramps immediately to 59-60 fps.
+            for i in 0..<13 {
+                meter.record(at: 10.0 + Double(i) / 60.0)
+            }
+            let fast = meter.fps(at: 10.0 + 12.0 / 60.0 + 0.005)
+            XCTAssertGreaterThanOrEqual(fast, 58.0)
+            XCTAssertLessThanOrEqual(fast, 60.0)
+
+            // Idle timeout (> 0.35 s without frames) resets cleanly to 0 fps.
+            XCTAssertEqual(meter.fps(at: 10.60), 0.0, accuracy: 0.01)
+
+            // 30 fps burst stays honest at ~30 fps (never inflated).
+            meter.reset()
+            for i in 0..<15 {
+                meter.record(at: 20.0 + Double(i) / 30.0)
+            }
+            let half = meter.fps(at: 20.0 + 14.0 / 30.0 + 0.005)
+            XCTAssertEqual(half, 30.0, accuracy: 1.0)
+
+            // 2 sporadic idle frames do not trigger high burst FPS.
+            meter.reset()
+            meter.record(at: 30.0)
+            meter.record(at: 30.25)
+            let sporadic = meter.fps(at: 30.30)
+            XCTAssertLessThanOrEqual(sporadic, 5.0)
+
+            // RetinaHUDContent.displayFPS overrides headline FPS cleanly.
+            var content = busySecond()
+            content.shown = 18
+            content.displayFPS = 60.0
+            let lines = content.lines(try labels("en"))
+            XCTAssertEqual(lines[0].spans.first?.text, "60 fps")
         }
     }
 #endif

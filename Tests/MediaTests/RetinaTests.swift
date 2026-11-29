@@ -313,7 +313,7 @@
                             offered.fulfill()
                         }
                     },
-                    failure: { e in print("Benchmark host:", e) })
+                    failure: { XCTFail("Benchmark host: " + $0.localizedDescription) })
                 defer { host.stop() }
                 await fulfillment(of: [offered], timeout: 5)
                 var intervals = [Double]()
@@ -338,7 +338,7 @@
                         last = now
                         bytes += n
                         count += 1
-                    }, failure: { _ in })
+                    }, failure: { XCTFail("Benchmark viewer: " + $0.localizedDescription) })
                 defer { viewer.stop() }
                 host.offer(sources[0])
                 await fulfillment(of: [initial], timeout: 8)
@@ -354,7 +354,8 @@
                 let id = Int(CVPixelBufferGetBaseAddress(image)!.load(as: UInt32.self))
                 CVPixelBufferUnlockBaseAddress(image, .readOnly)
                 XCTAssertTrue((0..<4).contains(id))
-                XCTAssertTrue(equal(image, sources[id]))
+                XCTAssertTrue((0..<4).contains(id) && equal(image, sources[id]))
+                XCTAssertGreaterThan(count, 4, "The stream must continue to deliver frames during motion")
                 let sorted = intervals.sorted()
                 XCTAssertFalse(sorted.isEmpty)
                 if !sorted.isEmpty {

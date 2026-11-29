@@ -280,6 +280,7 @@ final class DualScreenFiles: NSObject, NSFileProviderReplicatedExtension {
             if changedFields.contains(.contents) {
                 guard let url else { return (remote, NSFileProviderItemFields.contents) }
                 do { _ = try await c.upload(url, to: new, replacing: remote.value) } catch {
+                    if case FileFailure.duplicate = error { throw NSFileProviderError(.versionNoLongerAvailable) }
                     if old != new { return (remote, NSFileProviderItemFields.contents) }
                     throw error
                 }

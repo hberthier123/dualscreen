@@ -20,7 +20,10 @@
 #define USEAVX512
 #endif
 
-#if defined(__AVX2__) && defined (__SSE2__)
+#if defined(__x86_64__) && defined(__clang__) && !defined(__AVX2__)
+#define RUNTIME_AVX2
+#endif
+#if (defined(__AVX2__) || defined(RUNTIME_AVX2)) && defined (__SSE2__)
 #define USEAVX2
 #endif
 
@@ -81,7 +84,9 @@ int bshuf_using_SSE2(void) {
 
 
 int bshuf_using_AVX2(void) {
-#ifdef USEAVX2
+#ifdef RUNTIME_AVX2
+    return __builtin_cpu_supports("avx2");
+#elif defined(USEAVX2)
     return 1;
 #else
     return 0;
@@ -1433,6 +1438,9 @@ int64_t bshuf_shuffle_bit_eightelem_SSE(const void* in, void* out, const size_t 
  */
 
 #ifdef USEAVX2
+#ifdef RUNTIME_AVX2
+#pragma clang attribute push(__attribute__((target("avx2"))), apply_to=function)
+#endif
 /* Transpose bits within bytes. */
 int64_t bshuf_trans_bit_byte_AVX(const void* in, void* out, const size_t size,
          const size_t elem_size) {
@@ -1640,6 +1648,9 @@ int64_t bshuf_untrans_bit_elem_AVX(const void* in, void* out, const size_t size,
 }
 
 
+#ifdef RUNTIME_AVX2
+#pragma clang attribute pop
+#endif
 #else // #ifdef USEAVX2
 
 int64_t bshuf_trans_bit_byte_AVX(const void* in, void* out, const size_t size,
@@ -1839,6 +1850,9 @@ int64_t bshuf_trans_bit_elem(const void* in, void* out, const size_t size,
 #ifdef USEAVX512
     count = bshuf_trans_bit_elem_AVX512(in, out, size, elem_size);
 #elif defined USEAVX2
+#ifdef RUNTIME_AVX2
+    if (!bshuf_using_AVX2()) return bshuf_trans_bit_elem_SSE(in, out, size, elem_size);
+#endif
     count = bshuf_trans_bit_elem_AVX(in, out, size, elem_size);
 #elif defined(USESSE2)
     count = bshuf_trans_bit_elem_SSE(in, out, size, elem_size);
@@ -1858,6 +1872,9 @@ int64_t bshuf_untrans_bit_elem(const void* in, void* out, const size_t size,
 #ifdef USEAVX512
     count = bshuf_untrans_bit_elem_AVX512(in, out, size, elem_size);
 #elif defined USEAVX2
+#ifdef RUNTIME_AVX2
+    if (!bshuf_using_AVX2()) return bshuf_untrans_bit_elem_SSE(in, out, size, elem_size);
+#endif
     count = bshuf_untrans_bit_elem_AVX(in, out, size, elem_size);
 #elif defined(USESSE2)
     count = bshuf_untrans_bit_elem_SSE(in, out, size, elem_size);

@@ -285,15 +285,29 @@ public final class BlockVideo {
                     [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:]]
                         as CFDictionary, &pixel))
             guard let pixel else { return nil }
-            CVPixelBufferLockBaseAddress(pixel, [])
-            memset(CVPixelBufferGetBaseAddress(pixel), 128, CVPixelBufferGetBytesPerRow(pixel) * 16)
+            func sample(_ x: Int, _ y: Int) -> SIMD4<UInt8> {
+                SIMD4(UInt8((x / 4) * 64), UInt8((y / 4) * 64), UInt8((x % 4) * 80), 255)
+            }
+            guard CVPixelBufferLockBaseAddress(pixel, []) == kCVReturnSuccess else { return nil }
+            let source = CVPixelBufferGetBaseAddress(pixel)!
+            for y in 0..<16 {
+                let row = source.advanced(by: y * CVPixelBufferGetBytesPerRow(pixel)).assumingMemoryBound(to: SIMD4<UInt8>.self)
+                for x in 0..<16 { row[x] = sample(x, y) }
+            }
             CVPixelBufferUnlockBaseAddress(pixel, [])
             guard let msg = try codec.encode(pixel, reset: true) else { return nil }
             let out = try codec.decode(msg)
-            CVPixelBufferLockBaseAddress(out, .readOnly)
+            guard CVPixelBufferLockBaseAddress(out, .readOnly) == kCVReturnSuccess else { return nil }
             defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
-            let byte = CVPixelBufferGetBaseAddress(out)!.load(as: UInt8.self)
-            return abs(Int(byte) - 128) <= 2 ? codec : nil
+            for y in 0..<16 {
+                let row = CVPixelBufferGetBaseAddress(out)!.advanced(by: y * CVPixelBufferGetBytesPerRow(out))
+                    .assumingMemoryBound(to: SIMD4<UInt8>.self)
+                for x in 0..<16 {
+                    let expected = sample(x, y)
+                    for c in 0..<4 where abs(Int(row[x][c]) - Int(expected[c])) > 4 { return nil }
+                }
+            }
+            return codec
         } catch { return nil }
     }
 }

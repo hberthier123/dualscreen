@@ -3,6 +3,18 @@ import Foundation
 import IOSurface
 import Metal
 
+/// The scheduling priority of a host encoder queue on Apple GPUs (`retina.gpuPriority`: 0 high, 1 the system default,
+/// 2 low; unset leaves the queue alone). At low priority WindowServer's compositing goes ahead of the encoder's passes.
+func retinaApplyGPUPriority(_ queue: AnyObject) {
+    #if os(macOS)
+        guard let wanted = UserDefaults.standard.object(forKey: "retina.gpuPriority") as? Int, (0...2).contains(wanted) else { return }
+        let selector = NSSelectorFromString("setGPUPriority:")
+        guard queue.responds(to: selector), let method = class_getMethodImplementation(object_getClass(queue), selector) else { return }
+        typealias Setter = @convention(c) (AnyObject, Selector, UInt) -> Void
+        unsafeBitCast(method, to: Setter.self)(queue, selector, UInt(wanted))
+    #endif
+}
+
 /// Change scan on the GPU for the 5K encoder (host): one compute pass reads the captured IOSurface as raw 32-bit words,
 /// compares every word with the previous frame and flags the strips that changed. The CPU then locks the surface,
 /// which by then costs ~0.01 ms instead of ~3 ms (the lock only waits for WindowServer's GPU writes, and the Metal read
@@ -56,6 +68,7 @@ final class RetinaGPUDiff {
         else { return nil }
         self.device = device
         self.queue = queue
+        retinaApplyGPUPriority(queue as AnyObject)
         self.pipeline = pipeline
         self.flags = flags
     }
@@ -83,10 +96,10 @@ final class RetinaGPUDiff {
             textures[id] = bound
             return bound.texture
         }
-        // Evict entries not seen for 120 runs, then the least recently used beyond 8 (SCK cycles 3-5 surfaces; a new
-        // session or a bit-depth switch brings new ones).
-        textures = textures.filter { runs - $0.value.lastRun <= 120 }
-        while textures.count >= 8, let oldest = textures.min(by: { $0.value.lastRun < $1.value.lastRun }) {
+        // Evict entries not seen for 600 runs, then the least recently used beyond 16 (SCK cycles up to 8 surfaces;
+        // a new session or a bit-depth switch brings new ones).
+        textures = textures.filter { runs - $0.value.lastRun <= 600 }
+        while textures.count >= 16, let oldest = textures.min(by: { $0.value.lastRun < $1.value.lastRun }) {
             textures.removeValue(forKey: oldest.key)
         }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Uint, width: F.width, height: F.height,

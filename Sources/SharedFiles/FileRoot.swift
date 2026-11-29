@@ -67,6 +67,10 @@ public final class FileRoot {
         }
         return fd
     }
+    private func sameRevision(_ a: Darwin.stat, _ b: Darwin.stat) -> Bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size
+            && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+    }
     private func identifier(_ stat: Darwin.stat) -> String {
         "\(stat.st_dev)-\(stat.st_ino)-\(stat.st_birthtimespec.tv_sec)-\(stat.st_birthtimespec.tv_nsec)"
     }
@@ -154,7 +158,9 @@ public final class FileRoot {
                 }
                 if items.count > 8192 { throw FileFailure.invalidRequest }
             }
-            return try JSONEncoder().encode(items.sorted { $0.name < $1.name })
+            let data = try JSONEncoder().encode(items.sorted { $0.name < $1.name })
+            guard data.count <= maxFileListingBytes else { throw FileFailure.invalidRequest }
+            return data
         }
         guard let name = parts.last else { throw FileFailure.invalidPath }
         let parent = try directory(parts.dropLast())
@@ -234,7 +240,32 @@ public final class FileRoot {
                 let bytes = Array((identifier(staged) + "|" + id).utf8)
                 guard bytes.withUnsafeBytes({ fsetxattr(stage, Self.idAttribute, $0.baseAddress, $0.count, 0, 0) }) == 0
                 else { throw FileFailure.unavailable }
-                result = renameat(parent, name, dest, leaf)
+                // Other processes can save locally outside this server's lock. Keep the file displaced
+                // by the atomic swap under a unique sibling name until we have checked its actual version.
+                let recovery = "DualScreen conflict " + UUID().uuidString
+                let held = openat(dest, leaf, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+                guard held >= 0 else { throw FileFailure.duplicate }
+                defer { close(held) }
+                var locked = Darwin.stat()
+                guard flock(held, LOCK_EX | LOCK_NB) == 0, fstat(held, &locked) == 0,
+                      sameRevision(current, locked) else { throw FileFailure.duplicate }
+                guard renameatx_np(parent, name, dest, recovery, UInt32(RENAME_EXCL)) == 0 else {
+                    throw FileFailure.unavailable
+                }
+                defer {
+                    if let fd = activeStages.removeValue(forKey: path) {
+                        _ = fremovexattr(fd, Self.stageMarker, 0)
+                        close(fd)
+                    }
+                }
+                guard renameatx_np(dest, recovery, dest, leaf, UInt32(RENAME_SWAP)) == 0 else {
+                    // If the destination disappeared, the uploaded copy remains recoverable as a sibling.
+                    throw FileFailure.duplicate
+                }
+                var displaced = Darwin.stat()
+                guard fstatat(dest, recovery, &displaced, AT_SYMLINK_NOFOLLOW) == 0,
+                      sameRevision(locked, displaced) else { throw FileFailure.duplicate }
+                result = unlinkat(dest, recovery, 0)
             } else {
                 result = renameatx_np(parent, name, dest, leaf, UInt32(RENAME_EXCL))
             }

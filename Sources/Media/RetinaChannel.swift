@@ -93,7 +93,7 @@
         public static let depth8 = "retina.bgra8.v1"
         /// The viewer accepts the pixel stream over plain TCP (no TLS); it then opens the stream with the ticket's
         /// 32-byte secret, so only the paired viewer is adopted.
-        public static let plain = "retina.plain-tcp.v1"
+        public static let plain = "retina.direct-thunderbolt-plain.v2"
         /// The viewer decodes photo records (`RetinaPhoto`, tag 8), with green bits and rank words.
         public static let photo = "retina.photo-filter.v3"
         /// The viewer wants rank words (photo layout 3) wherever a strip allows them: fewer bytes on the wire for
@@ -105,6 +105,10 @@
         public static let chroma420Prediction = "retina.chroma420-prediction.v1"
         /// The viewer decodes tile-masked Tag 9 chroma strips (`mode | 8`: dirty video tiles only, clean desktop tiles untouched 4:4:4).
         public static let chromaTiles = "retina.chroma-tiles.v1"
+        /// The viewer decodes Tag 10 bit-plane / split-seam motion strips and Tag 11 row-phase strip cache hits.
+        public static let motionV2 = "retina.motion-v2.v1"
+        /// The viewer supports 2-credit sliding-window plain-TCP acknowledgements with VBlank phase margin.
+        public static let pipeWindow = "retina.pipe-window.v1"
         public static let request = "retina.rgb10.v2.request"
         public static let prefix = "retina.rgb10.v2.port."
         public let port: UInt16
@@ -112,29 +116,50 @@
         public let depth8: Bool
         /// Plain TCP instead of TLS (only offered to viewers that announced `plain`).
         public let plain: Bool
+        /// The host runs the sliding send window on this channel (only offered to viewers that announced
+        /// `pipeWindow`): the viewer then acknowledges with the windowed word (`retinaAckWord`).
+        public let pipeWindow: Bool
         fileprivate let secret: Data
-        fileprivate init(port: UInt16, secret: Data, depth8: Bool = false, plain: Bool = false) {
+        fileprivate init(port: UInt16, secret: Data, depth8: Bool = false, plain: Bool = false, pipeWindow: Bool = false) {
             self.port = port
             self.secret = secret
             self.depth8 = depth8
             self.plain = plain
+            self.pipeWindow = pipeWindow
         }
         public var action: String {
             Self.prefix + String(port) + "." + secret.base64EncodedString() + (depth8 ? ".8" : "") + (plain ? ".p" : "")
+                + (pipeWindow ? ".w" : "")
         }
         public init?(action: String) {
             guard action.hasPrefix(Self.prefix), action.utf8.count < 96 else { return nil }
             let fields = action.dropFirst(Self.prefix.count).split(separator: ".")
             let options = fields.dropFirst(2)
-            guard fields.count >= 2, fields.count <= 4, options.allSatisfy({ $0 == "8" || $0 == "p" }),
+            guard fields.count >= 2, fields.count <= 5, options.allSatisfy({ $0 == "8" || $0 == "p" || $0 == "w" }),
                 Set(options).count == options.count, let port = UInt16(fields[0]), port > 0,
                 let secret = Data(base64Encoded: String(fields[1])), secret.count == 32
             else { return nil }
-            self.init(port: port, secret: secret, depth8: options.contains("8"), plain: options.contains("p"))
+            self.init(port: port, secret: secret, depth8: options.contains("8"), plain: options.contains("p"),
+                      pipeWindow: options.contains("w"))
         }
     }
 
     private func word<T: FixedWidthInteger>(_ n: T) -> Data { withUnsafeBytes(of: n.bigEndian) { Data($0) } }
+    /// The frame number's share of a windowed acknowledgement word (`RetinaTicket.pipeWindow`).
+    private let retinaAckSequenceMask: UInt64 = 0x0000_FFFF_FFFF_FFFF
+    /// The 8-byte acknowledgement, before byte order. Without the window it is the frame number; with it the low 48
+    /// bits are the frame number and the top 16 the viewer's VBlank phase in microseconds (reserved: 0 today).
+    private func retinaAckWord(_ sequence: UInt64, phaseMicros: UInt16, windowed: Bool) -> UInt64 {
+        windowed ? (UInt64(phaseMicros) << 48) | (sequence & retinaAckSequenceMask) : sequence
+    }
+    /// The largest kernel buffer the system grants this socket (`kern.ipc.maxsockbuf` bounds it; 8 MB is refused
+    /// at the default limit, 6 MB is not).
+    private func setBestSocketBuf(_ fd: Int32, _ optName: Int32) {
+        for size in [8 << 20, 6 << 20, 4 << 20, 2 << 20] {
+            var value = Int32(size)
+            if setsockopt(fd, SOL_SOCKET, optName, &value, socklen_t(MemoryLayout<Int32>.size)) == 0 { return }
+        }
+    }
     private func number<T: FixedWidthInteger>(_ d: Data, at i: Int = 0) -> T {
         d.withUnsafeBytes { T(bigEndian: $0.loadUnaligned(fromByteOffset: i, as: T.self)) }
     }
@@ -256,6 +281,19 @@
         /// byte being written (ms), and the delivery time minus the capture's display time (ms; .nan when the capture
         /// carries none). The display adds its own half by number (`RetinaDelayMeter`).
         public var frameNumbers = [UInt64](), hostMs = [Double](), leadMs = [Double]()
+        /// The most frames written and not yet acknowledged at once (sliding window; stays 0 without it).
+        public var windowPeak = 0
+        /// The encoder's dirty-rectangle state at the snapshot (`RetinaEncoder.dirtyHintSummary`), and the frames
+        /// whose change scan a small hint bounded.
+        public var hints = "", smallHints = 0
+        /// Settling scans (`RetinaFrame.settleKey`) and how many of them found a strip to send.
+        public var settles = 0, settleFinds = 0
+        /// Frames that sent chroma strips at rest once more, lossless (`RetinaEncoder.restRefreshes`).
+        public var rests = 0
+        /// Per acknowledged frame: the viewer's next VBlank (the acknowledgement's arrival plus the phase it
+        /// carries) minus the frame's display time on this Mac, in seconds. Modulo the refresh period it is the
+        /// phase between the two displays' clocks; it stays put only while both refresh at the same rate.
+        public var vblankOffsets = [Double]()
         public init() {}
     }
 
@@ -301,62 +339,39 @@
         private var listenFd: Int32
         private var wakeRead: Int32
         private let secret: Data
+        /// Sliding send window (`RetinaTicket.pipeWindow`): frames are written with `sendOnly` and a thread of its
+        /// own reads their acknowledgements.
+        let pipeWindow: Bool
+        // Guarded by `fdLock`: frames written (or being written) and not yet acknowledged, when the last write or
+        // acknowledgement happened, and who closes the descriptor (the acknowledgement thread while it runs).
+        private var awaiting = 0, ackProgressAt = 0.0
+        private var ackActive = false, closeAfterAcks = false
+        /// A viewer that reads a frame and never acknowledges it ends the session after this long, like the
+        /// receive timeout of the stop-and-wait path.
+        private static let ackTimeout = 12.0
 
-        init?(secret: Data) {
+        private let expectedPeer: Data
+
+        init?(secret: Data, route: RetinaCableRoute, pipeWindow: Bool = false) {
+            guard var local = SocketReader.address(route.local, port: 0, interfaceIndex: route.index),
+                  let peer = RetinaCableRoute.literal(route.peer) else { return nil }
+            expectedPeer = peer
             self.secret = secret
-            // Dual-stack IPv6 listener accepts both IPv4-mapped and native IPv6 viewers; fall back to IPv4 if needed.
-            var lfd = socket(AF_INET6, SOCK_STREAM, 0)
-            var boundPort: UInt16 = 0
-            if lfd >= 0 {
-                Self.setOpt(lfd, SOL_SOCKET, SO_REUSEADDR, 1)
-                Self.setOpt(lfd, SOL_SOCKET, SO_NOSIGPIPE, 1)
-                Self.setOpt(lfd, IPPROTO_IPV6, IPV6_V6ONLY, 0)
-                var sin6 = sockaddr_in6()
-                sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-                sin6.sin6_family = sa_family_t(AF_INET6)
-                sin6.sin6_addr = in6addr_any
-                sin6.sin6_port = 0
-                let rc = withUnsafePointer(to: &sin6) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
-                }
-                if rc == 0, listen(lfd, 8) == 0 {
-                    var actual = sockaddr_in6()
-                    var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
-                    let gn = withUnsafeMutablePointer(to: &actual) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(lfd, $0, &len) }
-                    }
-                    if gn == 0 { boundPort = UInt16(bigEndian: actual.sin6_port) }
-                }
-                if boundPort == 0 {
-                    close(lfd)
-                    lfd = -1
-                }
+            self.pipeWindow = pipeWindow
+            let lfd = socket(local.family, SOCK_STREAM, 0)
+            guard lfd >= 0 else { return nil }
+            let bound = withUnsafePointer(to: &local.storage) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lfd, $0, local.length) }
             }
-            if lfd < 0 {
-                lfd = socket(AF_INET, SOCK_STREAM, 0)
-                guard lfd >= 0 else { return nil }
-                Self.setOpt(lfd, SOL_SOCKET, SO_REUSEADDR, 1)
-                Self.setOpt(lfd, SOL_SOCKET, SO_NOSIGPIPE, 1)
-                var sin = sockaddr_in()
-                sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                sin.sin_family = sa_family_t(AF_INET)
-                sin.sin_addr = in_addr(s_addr: INADDR_ANY)
-                sin.sin_port = 0
-                let rc = withUnsafePointer(to: &sin) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-                }
-                if rc == 0, listen(lfd, 8) == 0 {
-                    var actual = sockaddr_in()
-                    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-                    let gn = withUnsafeMutablePointer(to: &actual) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(lfd, $0, &len) }
-                    }
-                    if gn == 0 { boundPort = UInt16(bigEndian: actual.sin_port) }
-                }
-                if boundPort == 0 {
-                    close(lfd)
-                    return nil
-                }
+            var actual = sockaddr_storage(), length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            guard bound == 0, route.bindInterface(lfd, family: local.family), listen(lfd, 8) == 0,
+                  withUnsafeMutablePointer(to: &actual, { pointer in
+                      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(lfd, $0, &length) }
+                  }) == 0 else { close(lfd); return nil }
+            let boundPort = withUnsafePointer(to: &actual) { ptr in
+                local.family == AF_INET
+                    ? ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) }
+                    : ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) }
             }
             var fds: [Int32] = [-1, -1]
             guard pipe(&fds) == 0 else {
@@ -371,7 +386,10 @@
             self.port = boundPort
         }
 
-        func start(onAccepted: @escaping @Sendable () -> Void, onFailed: @escaping @Sendable (Error) -> Void) {
+        /// `onAck` (sliding window only): each acknowledgement's frame number, phase and arrival time, in order,
+        /// on the acknowledgement thread.
+        func start(onAccepted: @escaping @Sendable () -> Void, onFailed: @escaping @Sendable (Error) -> Void,
+                   onAck: (@Sendable (UInt64, UInt16, Double) -> Void)? = nil) {
             let lfd = listenFd
             let wr = wakeRead
             listenFd = -1
@@ -379,7 +397,7 @@
             let secret = self.secret
             let thread = Thread { [self] in
                 acceptLoop(listenFd: lfd, wakeRead: wr, secret: secret,
-                           onAccepted: onAccepted, onFailed: onFailed)
+                           onAccepted: onAccepted, onFailed: onFailed, onAck: onAck)
             }
             thread.name = "net.dualscreen.retina.host.accept"
             thread.qualityOfService = .userInteractive
@@ -409,7 +427,8 @@
 
         private func acceptLoop(listenFd: Int32, wakeRead: Int32, secret: Data,
                                 onAccepted: @escaping @Sendable () -> Void,
-                                onFailed: @escaping @Sendable (Error) -> Void) {
+                                onFailed: @escaping @Sendable (Error) -> Void,
+                                onAck: (@Sendable (UInt64, UInt16, Double) -> Void)?) {
             defer {
                 close(listenFd)
                 close(wakeRead)
@@ -420,8 +439,7 @@
                 if ww >= 0 { close(ww) }
             }
             let deadline = CACurrentMediaTime() + 12.0
-            var attempts = 0
-            while !isStoppedFlag() && attempts < 8 {
+            while !isStoppedFlag() {
                 let remMs = Int32(max(0, (deadline - CACurrentMediaTime()) * 1000))
                 if remMs == 0 { break }
                 var pfds = [pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0),
@@ -444,10 +462,11 @@
                     if errno == EINTR || errno == EAGAIN { continue }
                     continue
                 }
-                attempts += 1
+                let peer = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { RetinaCableRoute.bytes($0) } }
+                guard peer == expectedPeer else { close(cfd); continue }
                 Self.setOpt(cfd, SOL_SOCKET, SO_NOSIGPIPE, 1)
                 Self.setOpt(cfd, IPPROTO_TCP, TCP_NODELAY, 1)
-                Self.setOpt(cfd, SOL_SOCKET, SO_SNDBUF, 4 << 20)
+                setBestSocketBuf(cfd, SO_SNDBUF)
                 Self.setOpt(cfd, SOL_SOCKET, SO_RCVBUF, 256 << 10)
                 Self.setOpt(cfd, SOL_SOCKET, SO_KEEPALIVE, 1)
                 Self.setOpt(cfd, IPPROTO_TCP, TCP_KEEPALIVE, 2)
@@ -474,7 +493,12 @@
                     }
                     if n > 0 {
                         filled += n
-                        if filled == secret.count { ok = (Data(got) == secret); break }
+                        if filled == secret.count {
+                            ok = secret.withUnsafeBytes { expected in
+                                got.withUnsafeBytes { received in timingsafe_bcmp(expected.baseAddress!, received.baseAddress!, secret.count) == 0 }
+                            }
+                            break
+                        }
                     } else if n < 0 && errno == EINTR {
                         continue
                     } else {
@@ -490,7 +514,10 @@
                     }
                     clientFd = cfd
                     ready = true
+                    let acks = pipeWindow ? onAck : nil
+                    ackActive = acks != nil
                     fdLock.unlock()
+                    if let acks { startAckThread(fd: cfd, onAck: acks, onFailed: onFailed) }
                     onAccepted()
                     return
                 }
@@ -535,8 +562,92 @@
             }
         }
 
+        /// The acknowledgement reader of the sliding window. It holds this object only while it waits (a second at
+        /// most), so a host that is dropped without `stop()` still closes its socket.
+        private func startAckThread(fd: Int32, onAck: @escaping @Sendable (UInt64, UInt16, Double) -> Void,
+                                    onFailed: @escaping @Sendable (Error) -> Void) {
+            let thread = Thread { [weak self] in
+                var word: UInt64 = 0, got = 0
+                while let host = self, host.ackStep(fd, &word, &got, onAck: onAck, onFailed: onFailed) {}
+            }
+            thread.name = "net.dualscreen.retina.host.ack"
+            thread.qualityOfService = .userInteractive
+            thread.start()
+        }
+
+        /// Waits up to a second for acknowledgement bytes and reports a complete word. False when the thread is
+        /// done: the channel stopped, or the stream failed (`onFailed`, unless stopped).
+        private func ackStep(_ fd: Int32, _ word: inout UInt64, _ got: inout Int,
+                             onAck: @Sendable (UInt64, UInt16, Double) -> Void,
+                             onFailed: @Sendable (Error) -> Void) -> Bool {
+            var failure: Error?
+            var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let status = poll(&item, 1, 1000)
+            if status < 0 {
+                let code = errno
+                if code != EINTR { failure = NWError.posix(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            } else if status == 0 {
+                // A quiet second is normal while nothing is on the wire; it is a failure only once a frame has
+                // waited `ackTimeout` for its acknowledgement.
+                fdLock.lock()
+                let overdue = awaiting > 0 && CACurrentMediaTime() - ackProgressAt >= Self.ackTimeout
+                fdLock.unlock()
+                if overdue { failure = NWError.posix(.ETIMEDOUT) }
+            } else {
+                let filled = got
+                let n = withUnsafeMutableBytes(of: &word) { Darwin.recv(fd, $0.baseAddress! + filled, 8 - filled, 0) }
+                let code = errno
+                if n > 0 {
+                    got += n
+                    if got == 8 {
+                        got = 0
+                        let raw = UInt64(bigEndian: word), at = CACurrentMediaTime()
+                        fdLock.lock()
+                        awaiting = max(0, awaiting - 1)
+                        ackProgressAt = at
+                        fdLock.unlock()
+                        onAck(raw & retinaAckSequenceMask, UInt16(raw >> 48), at)
+                    }
+                } else if n == 0 {
+                    failure = NWError.posix(.ECONNRESET)
+                } else if code != EINTR && code != EAGAIN && code != EWOULDBLOCK {
+                    failure = NWError.posix(POSIXErrorCode(rawValue: code) ?? .EIO)
+                }
+            }
+            fdLock.lock()
+            if failure == nil && !stopped {
+                fdLock.unlock()
+                return true
+            }
+            let quiet = stopped
+            ackActive = false
+            // `closeClient()` ran while this thread still used the descriptor: close it here.
+            let cfd = closeAfterAcks ? clientFd : -1
+            if cfd >= 0 { clientFd = -1 }
+            fdLock.unlock()
+            if cfd >= 0 { close(cfd) }
+            if !quiet, let failure { onFailed(failure) }
+            return false
+        }
+
         /// Called serially on `RetinaVideoHost.sendQueue`.
-        func sendAndAck(_ frame: RetinaFrame) throws {
+        func sendAndAck(_ frame: RetinaFrame) throws { try transmit(frame, awaitAck: true) }
+
+        /// Sliding window: the same wire write as `sendAndAck` without waiting for the acknowledgement, which the
+        /// acknowledgement thread reads. Called serially on `RetinaVideoHost.sendQueue`.
+        func sendOnly(_ frame: RetinaFrame) throws {
+            // Counted before the first byte: the acknowledgement can arrive before the write returns.
+            fdLock.lock()
+            awaiting += 1
+            ackProgressAt = CACurrentMediaTime()
+            fdLock.unlock()
+            try transmit(frame, awaitAck: false)
+            fdLock.lock()
+            ackProgressAt = CACurrentMediaTime()
+            fdLock.unlock()
+        }
+
+        private func transmit(_ frame: RetinaFrame, awaitAck: Bool) throws {
             fdLock.lock()
             let fd = stopped ? -1 : clientFd
             fdLock.unlock()
@@ -588,6 +699,7 @@
                 }
                 try sendAll(fd, dst, total)
             }
+            guard awaitAck else { return }
 
             var ackBE: UInt64 = 0
             try withUnsafeMutableBytes(of: &ackBE) { buf in
@@ -616,6 +728,12 @@
         /// Called on `RetinaVideoHost.sendQueue` after `stop()` has unwound any in-flight send/recv.
         func closeClient() {
             fdLock.lock()
+            if ackActive {
+                // The acknowledgement thread may be inside poll/recv on it: it closes the descriptor as it ends.
+                closeAfterAcks = true
+                fdLock.unlock()
+                return
+            }
             let cfd = clientFd
             clientFd = -1
             fdLock.unlock()
@@ -623,17 +741,61 @@
         }
     }
 
+    /// A TLS send includes the viewer’s acknowledgement. If it repeatedly takes longer than a refresh and
+    /// encoded frames are already waiting, reserve the encoder for a fresher capture near the next send.
+    struct RetinaTLSPacing {
+        private let configuredDepth: Int
+        private var pressure = 0, secondsPerByte = 0.0, encodeSeconds = 0.006
+        private var lastAck: Double?
+
+        init(configuredDepth: Int) { self.configuredDepth = min(max(configuredDepth, 0), 3) }
+
+        var depth: Int { configuredDepth > 0 ? configuredDepth : (pressure >= 3 ? 1 : 2) }
+
+        mutating func encoded(seconds: Double) {
+            guard configuredDepth == 0 else { return }
+            encodeSeconds = 0.75 * encodeSeconds + 0.25 * min(seconds, 0.050)
+        }
+
+        mutating func acknowledged(bytes: Int, seconds: Double, waiting: Bool, at now: Double) {
+            guard configuredDepth == 0, bytes > 0 else { return }
+            lastAck = now
+            if seconds > 1.0 / 60 && waiting {
+                pressure = min(6, pressure + 1)
+            } else {
+                pressure = max(0, pressure - 2)
+            }
+            if bytes >= 256 << 10 {
+                let rate = seconds / Double(bytes)
+                secondsPerByte = secondsPerByte == 0 ? rate : 0.75 * secondsPerByte + 0.25 * rate
+            }
+        }
+
+        mutating func delayForWrite(bytes: Int, at now: Double) -> Double? {
+            guard configuredDepth == 0, let lastAck else { return nil }
+            if now - lastAck > 0.2 {
+                self = RetinaTLSPacing(configuredDepth: 0)
+                return nil
+            }
+            guard pressure >= 3 else { return nil }
+            // Under sustained pressure, leave the estimated encode time plus a small lead before the ACK.
+            let delay = 0.98 * secondsPerByte * Double(bytes) - encodeSeconds - 0.00075
+            return delay > 0.002 ? min(delay, 0.050) : nil
+        }
+    }
+
     public final class RetinaVideoHost: @unchecked Sendable {
         private let queue = DispatchQueue(label: "net.dualscreen.retina.host", qos: .userInteractive)
         private let encodeQueue = DispatchQueue(label: "net.dualscreen.retina.host.encode", qos: .userInteractive)
-        /// Co-locates Thunderbolt socket writes on Apple Silicon E-cores (with `sendInterval` burst boost) to avoid
-        /// cross-cluster mbuf coherency stalls with `bridge0` softirqs (`retina.sendQoS` = "userInteractive" to override).
+        /// Runs socket writes at `.userInteractive` by default so CPU saturation (video renders, builds) never
+        /// starves frame transmission on Apple Silicon E-cores (`retina.sendQoS` = "utility" restores E-core placement).
         private static let sendQueueQoS: DispatchQoS = {
             switch UserDefaults.standard.string(forKey: "retina.sendQoS")?.lowercased() {
-            case "userinteractive", "ui": return .userInteractive
-            case "userinitiated": return .userInitiated
+            case "utility": return .utility
             case "default": return .default
-            default: return .utility
+            case "userinitiated": return .userInitiated
+            case "userinteractive", "ui": return .userInteractive
+            default: return .userInteractive
             }
         }()
         private let sendQueue = DispatchQueue(label: "net.dualscreen.retina.host.send", qos: RetinaVideoHost.sendQueueQoS)
@@ -643,13 +805,20 @@
         private var socket: NWConnection?, candidates = [ObjectIdentifier: NWConnection]()
         private let plainSocket: PlainSocketHost?
         private var nwSendBatch = Data(capacity: RetinaFrame.stripBytes + 64)
-        /// Raw POSIX TCP socket for plain-TCP sessions (`retina.socketHost -bool NO` restores NWConnection).
+        /// Raw POSIX TCP socket for plain-TCP sessions (`retina.socketHost -bool NO` requires TLS).
         static let socketHost = UserDefaults.standard.object(forKey: "retina.socketHost") as? Bool ?? true
         private var latest: CVPixelBuffer?, stopped = false
-        private var latestAt = 0.0, preparedAt = 0.0
-        /// When the pending capture was delivered and its display time, and the same for the encoded frame in `prepared`.
-        private var latestShown = Double.nan, preparedCapture = (at: 0.0, shown: Double.nan)
+        private var latestAt = 0.0
+        /// Union of `SCStreamFrameInfo.dirtyRects` strip masks across all offered/superseded captures since last encode.
+        private var pendingDirtyMask: UInt64 = 0
+        /// When the pending capture was delivered and its display time.
+        private var latestShown = Double.nan
+        /// The pending capture is a settling scan (`RetinaFrame.settleKey`) and nothing newer.
+        private var latestSettling = false
+        /// `codec.restRefreshes` as of the last encoded frame.
+        private var restsSeen = 0
         private var encoding = false, sending = false
+        private var keepaliveTimer: DispatchSourceTimer?
         private var stashTotals = (reused: 0, stashed: 0)
         private var pipeline = RetinaPipelineStats()
         public func takeStats() -> RetinaPipelineStats {
@@ -667,7 +836,62 @@
             stashTotals.stashed += stats.stashed
             lock.unlock()
         }
-        private var prepared: RetinaFrame?
+        private struct PreparedFrame {
+            let frame: RetinaFrame
+            let at: Double
+            let capture: (at: Double, shown: Double)
+        }
+        /// An explicit queue depth keeps fixed buffering on every transport. Raw TCP uses two by default.
+        private static let configuredDepth = UserDefaults.standard.integer(forKey: "retina.preparedDepth")
+        private var tlsPacing = RetinaTLSPacing(configuredDepth: RetinaVideoHost.configuredDepth)
+        private var tlsWake: (number: UInt64, work: DispatchWorkItem)?
+        private var prepared = [PreparedFrame]()
+        /// The sliding send window is on (`RetinaTicket.pipeWindow`, on the raw plain-TCP socket only): up to
+        /// `windowFrames` frames are written before the first of them is acknowledged, so the cable carries frame
+        /// N+1 while the viewer still decodes N-1 and holds N. Off, every frame waits for the previous one's
+        /// acknowledgement (stop-and-wait).
+        public let pipeWindow: Bool
+        /// Frames allowed on the wire at once with the window (`retina.windowFrames`, default 2, range 1...3), and
+        /// the bytes in flight above which a second frame waits (so the kernel buffers hold what is written).
+        public static let windowFrames: Int = {
+            let v = UserDefaults.standard.integer(forKey: "retina.windowFrames")
+            return v > 0 ? min(max(v, 1), 3) : 2
+        }()
+        private static let maxWindowBytes = 12 << 20
+        /// A frame written (or being written) and not yet acknowledged.
+        private final class WindowFrame {
+            let number: UInt64, size: Int
+            let capture: (at: Double, shown: Double)
+            /// When its write began and how long it waited after encode (including `sendQueue` dispatch):
+            /// set on `sendQueue` before the first byte, read on `queue`, both under `lock`.
+            var t0 = 0.0, queued = 0.0
+            init(number: UInt64, size: Int, queued: Double, capture: (at: Double, shown: Double)) {
+                self.number = number
+                self.size = size
+                self.queued = queued
+                self.capture = capture
+            }
+        }
+        /// In wire order; touched only on `queue`.
+        private var inFlight = [WindowFrame](), inFlightBytes = 0
+        private var viewerPhase: UInt16 = 0
+        private var phaseHandler: ((UInt16) -> Void)?
+        /// The top 16 bits of the viewer's latest windowed acknowledgement: reserved for its VBlank phase in
+        /// microseconds (viewers send 0 today).
+        public var lastViewerPhaseMicros: UInt16 { lock.lock(); defer { lock.unlock() }; return viewerPhase }
+        /// Called on the channel queue with the phase of each windowed acknowledgement.
+        public var onViewerPhase: ((UInt16) -> Void)? {
+            get { lock.lock(); defer { lock.unlock() }; return phaseHandler }
+            set { lock.lock(); phaseHandler = newValue; lock.unlock() }
+        }
+        private var changedHandler: (() -> Void)?
+        /// Called on the encode queue for each frame that differed from the one before it.
+        public var onChangedFrame: (() -> Void)? {
+            get { lock.lock(); defer { lock.unlock() }; return changedHandler }
+            set { lock.lock(); changedHandler = newValue; lock.unlock() }
+        }
+        /// The encoder may send Tag 10 / Tag 11 strips (`RetinaTicket.motionV2`).
+        public let motionV2: Bool
         private let failure: (Error) -> Void
         /// 8-bit BGRA session: only buffers of `pixelFormat` are encoded (frames captured before a depth switch are
         /// dropped).
@@ -677,32 +901,34 @@
         /// channel, so the viewer never sees its socket drop before it has moved to the new one). Set at init only:
         /// the listener can be ready before the caller's next line runs.
         private var connected: (() -> Void)?
-        /// Plain TCP session: the viewer must send this secret first.
-        private let plainSecret: Data?
+
         /// The pixel stream runs over plain TCP (no TLS).
-        public var plain: Bool { plainSecret != nil }
+        public var plain: Bool { plainSocket != nil }
         /// Active quality/chroma mode on the encoder (live-switchable without restarting the channel).
         public var qualityMode: RetinaQualityMode { codec.qualityMode }
         public func setQualityMode(_ mode: RetinaQualityMode) { codec.setQualityMode(mode) }
         public init(motionCopies: Bool = false, stripCache: Bool = false, gpuLZ4: Bool = false, depth8: Bool = false,
-                    plain: Bool = false, photo: Bool = false, photoRank: Bool = false, chroma: Bool = false,
+                    plainRoute: RetinaCableRoute? = nil, photo: Bool = false, photoRank: Bool = false, chroma: Bool = false,
                     predict420: Bool = false, chromaTiles: Bool = false,
+                    motionV2: Bool = false, pipeWindow: Bool = false,
                     qualityMode: RetinaQualityMode = .lossless444, connected: (() -> Void)? = nil,
                     offer: @escaping (RetinaTicket) -> Void, failure: @escaping (Error) -> Void) throws {
             self.depth8 = depth8
             self.connected = connected
+            self.motionV2 = motionV2
             pixelFormat = RetinaFrame.pixelFormat(depth8: depth8)
             codec = RetinaEncoder(motionCopies: motionCopies,
                                   stripCacheSlots: stripCache ? RetinaStripCache.defaultSlots : 0, gpuChunks: gpuLZ4,
                                   photo: photo, photoRank: photo && photoRank, depth8: depth8,
                                   chroma: chroma, predict420: predict420, chromaTiles: chromaTiles,
-                                  qualityMode: qualityMode)
+                                  motionV2: motionV2, qualityMode: qualityMode)
+            codec.keepGPUWarm()
             self.failure = failure
             let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-            plainSecret = plain ? secret : nil
-            if plain && Self.socketHost, let rawHost = PlainSocketHost(secret: secret) {
+            if let plainRoute, Self.socketHost, let rawHost = PlainSocketHost(secret: secret, route: plainRoute, pipeWindow: pipeWindow) {
                 plainSocket = rawHost
                 listener = nil
+                self.pipeWindow = pipeWindow
                 rawHost.start(
                     onAccepted: { [weak self] in
                         self?.queue.async {
@@ -711,28 +937,31 @@
                                 self.connected = nil
                                 connected()
                             }
+                            self.startKeepalive()
                             self.pump()
                         }
                     },
                     onFailed: { [weak self] e in
                         self?.queue.async { self?.failed(e) }
+                    },
+                    onAck: { [weak self] sequence, phase, at in
+                        self?.queue.async { self?.acknowledged(sequence, phase: phase, at: at) }
                     }
                 )
                 let port = rawHost.port
                 queue.async {
-                    offer(.init(port: port, secret: secret, depth8: depth8, plain: true))
+                    offer(.init(port: port, secret: secret, depth8: depth8, plain: true, pipeWindow: pipeWindow))
                 }
                 return
             }
             plainSocket = nil
-            let nwListener = try NWListener(using: plain
-                ? SessionTLS.plainParameters(keepalive: true)
-                : SessionTLS.parameters(identity: "DualScreen-RGB10-v2", secret: secret, keepalive: true))
+            self.pipeWindow = false
+            let nwListener = try NWListener(using: SessionTLS.parameters(identity: "DualScreen-RGB10-v2", secret: secret, keepalive: true))
             listener = nwListener
             nwListener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 if case .ready = state, let port = nwListener.port {
-                    offer(.init(port: port.rawValue, secret: secret, depth8: depth8, plain: plain))
+                    offer(.init(port: port.rawValue, secret: secret, depth8: depth8))
                 }
                 if case .failed(let e) = state { self.failed(e) }
             }
@@ -749,32 +978,30 @@
             }
             let id = ObjectIdentifier(conn)
             candidates[id] = conn
-            queue.asyncAfter(deadline: .now() + 6) { [weak self] in self?.candidates.removeValue(forKey: id)?.cancel() }
+            queue.asyncAfter(deadline: .now() + 6) { [weak self, weak conn] in
+                guard let self, let conn, self.candidates[id] === conn else { return }
+                self.candidates.removeValue(forKey: id)
+                conn.cancel()
+            }
             conn.stateUpdateHandler = { [weak self, weak conn] state in
                 guard let self, let conn else { return }
                 switch state {
                 case .ready:
-                    let adopt = { [weak self, weak conn] in
-                        guard let self, let conn else { return }
-                        guard self.candidates.removeValue(forKey: id) != nil, self.socket == nil, !self.isStopped else {
-                            conn.cancel()
-                            return
-                        }
-                        self.socket = conn
-                        self.listener?.cancel()
-                        for c in self.candidates.values { c.cancel() }
-                        self.candidates.removeAll()
-                        if let connected = self.connected {
-                            self.connected = nil
-                            connected()
-                        }
-                        self.pump()
+                    guard self.candidates.removeValue(forKey: id) != nil, self.socket == nil, !self.isStopped else {
+                        conn.cancel()
+                        return
                     }
-                    guard let expected = self.plainSecret else { adopt(); return }
-                    // Plain TCP: the stream starts with the ticket's secret (callbacks run on `queue`, like this handler).
-                    conn.receive(minimumIncompleteLength: expected.count, maximumLength: expected.count) { data, _, _, _ in
-                        if data == expected { adopt() } else { conn.cancel() }
-                    }
+                    self.socket = conn
+                    self.listener?.cancel()
+                    for other in self.candidates.values { other.cancel() }
+                    self.candidates.removeAll()
+                    let connected = self.connected
+                    self.connected = nil
+                    connected?()
+                    self.startKeepalive()
+                    self.pump()
+                case .cancelled:
+                    self.candidates.removeValue(forKey: id)
                 case .failed(let e):
                     self.candidates.removeValue(forKey: id)
                     if self.socket === conn { self.failed(e) }
@@ -792,6 +1019,25 @@
         /// timestamp), when there is one.
         public func offer(_ pixel: CVPixelBuffer, shown: Double = .nan) {
             guard CVPixelBufferGetPixelFormatType(pixel) == pixelFormat else { return }
+            let frameDirty: UInt64 = {
+                let raw: AnyObject?
+                if #available(macOS 12.0, *) {
+                    raw = CVBufferCopyAttachment(pixel, RetinaFrame.dirtyMaskKey, nil)
+                } else {
+                    raw = CVBufferGetAttachment(pixel, RetinaFrame.dirtyMaskKey, nil)?.takeUnretainedValue()
+                }
+                if let n = raw as? NSNumber {
+                    let m = n.uint64Value & RetinaFrame.fullMask
+                    return m == 0 ? RetinaFrame.fullMask : m
+                }
+                return RetinaFrame.fullMask
+            }()
+            let settling: Bool
+            if #available(macOS 12.0, *) {
+                settling = CVBufferCopyAttachment(pixel, RetinaFrame.settleKey, nil) != nil
+            } else {
+                settling = CVBufferGetAttachment(pixel, RetinaFrame.settleKey, nil) != nil
+            }
             lock.lock()
             guard !stopped else {
                 lock.unlock()
@@ -800,24 +1046,106 @@
             pipeline.offered += 1
             if latest != nil { pipeline.superseded += 1 }
             let wake = latest == nil
+            // Offered on top of a capture that is still waiting, the settling scan is that capture's own scan.
+            latestSettling = settling && (latest == nil || latestSettling)
             latest = pixel
             latestAt = CACurrentMediaTime()
             latestShown = shown
+            pendingDirtyMask |= frameDirty
             lock.unlock()
-            if wake { queue.async { self.pump() } }
+            if wake {
+                queue.async {
+                    if self.socket != nil || self.plainSocket?.isReady == true { self.startKeepalive() }
+                    self.pump()
+                }
+            }
         }
+        private func startKeepalive() {
+            guard keepaliveTimer == nil, !isStopped else { return }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400), leeway: .milliseconds(50))
+            timer.setEventHandler { [weak self] in
+                guard let self, !self.isStopped, !self.encoding else { return }
+                self.lock.lock()
+                let hasLatest = self.latest != nil
+                let recent = self.latestAt > 0 && (CACurrentMediaTime() - self.latestAt) < 30.0
+                self.lock.unlock()
+                guard recent else {
+                    self.keepaliveTimer?.cancel()
+                    self.keepaliveTimer = nil
+                    return
+                }
+                guard !hasLatest else { return }
+                self.encoding = true
+                self.encodeQueue.async {
+                    self.codec.keepGPUWarm()
+                    self.queue.async {
+                        self.encoding = false
+                        if !self.isStopped { self.pump() }
+                    }
+                }
+            }
+            keepaliveTimer = timer
+            timer.resume()
+        }
+        private func cancelTLSWake() {
+            tlsWake?.work.cancel()
+            tlsWake = nil
+        }
+        /// Called once per TLS send, on the host queue. The ACK always releases the hold first if it arrives early.
+        private func scheduleTLSEncode(for number: UInt64, bytes: Int) {
+            guard let delay = tlsPacing.delayForWrite(bytes: bytes, at: CACurrentMediaTime()) else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.tlsWake?.number == number else { return }
+                self.tlsWake = nil
+                self.pump()
+            }
+            tlsWake = (number, work)
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
         private func pump() {
             let ready = socket != nil || (plainSocket?.isReady == true)
             guard ready, !isStopped else { return }
-            if !sending, let frame = prepared {
-                prepared = nil
+            // Sliding window: the next frame may be written while earlier ones await their acknowledgement, up to
+            // at most `windowFrames` frames. Another frame may start while fewer than `maxWindowBytes` are outstanding.
+            let windowOpen = !pipeWindow || inFlight.isEmpty
+                || (inFlight.count < Self.windowFrames && inFlightBytes < Self.maxWindowBytes)
+            if !sending, !prepared.isEmpty, windowOpen {
+                let next = prepared.removeFirst()
+                let frame = next.frame
                 sending = true
-                let queued = (CACurrentMediaTime() - preparedAt) * 1000
-                let capture = preparedCapture
-                if let plainSocket {
+                let queued = (CACurrentMediaTime() - next.at) * 1000
+                let capture = next.capture
+                if let plainSocket, pipeWindow {
+                    // On the list before its first byte is written: the acknowledgement may overtake the write's
+                    // return. Its statistics are recorded when it is acknowledged (`acknowledged`).
+                    let entry = WindowFrame(number: frame.number, size: frame.strips.reduce(0) { $0 + $1.count },
+                                            queued: queued, capture: capture)
+                    inFlight.append(entry)
+                    inFlightBytes += entry.size
+                    lock.lock()
+                    pipeline.windowPeak = max(pipeline.windowPeak, inFlight.count)
+                    lock.unlock()
                     sendQueue.async {
                         do {
                             let t0 = CACurrentMediaTime()
+                            self.lock.lock()
+                            entry.t0 = t0
+                            entry.queued = (t0 - next.at) * 1000
+                            self.lock.unlock()
+                            try plainSocket.sendOnly(frame)
+                            self.queue.async {
+                                self.sending = false
+                                self.pump()
+                            }
+                        } catch { self.queue.async { self.failed(error) } }
+                    }
+                } else if let plainSocket {
+                    sendQueue.async {
+                        do {
+                            let t0 = CACurrentMediaTime()
+                            let actualQueued = (t0 - next.at) * 1000
                             try plainSocket.sendAndAck(frame)
                             let ms = (CACurrentMediaTime() - t0) * 1000
                             let size = frame.strips.reduce(0) { $0 + $1.count }
@@ -825,7 +1153,7 @@
                             self.pipeline.sent += 1
                             self.pipeline.bytes += size
                             self.pipeline.transmitMs.append(ms)
-                            self.pipeline.queuedMs.append(queued)
+                            self.pipeline.queuedMs.append(actualQueued)
                             self.pipeline.frameNumbers.append(frame.number)
                             self.pipeline.hostMs.append((t0 - capture.at) * 1000)
                             self.pipeline.leadMs.append((capture.at - capture.shown) * 1000)
@@ -837,12 +1165,14 @@
                         } catch { self.queue.async { self.failed(error) } }
                     }
                 } else if let socket {
+                    let size = frame.strips.reduce(0) { $0 + $1.count }
+                    scheduleTLSEncode(for: frame.number, bytes: size)
                     Task {
                         do {
                             let t0 = CACurrentMediaTime()
                             try await transmit(frame, on: socket)
-                            let ms = (CACurrentMediaTime() - t0) * 1000
-                            let size = frame.strips.reduce(0) { $0 + $1.count }
+                            let ackAt = CACurrentMediaTime()
+                            let ms = (ackAt - t0) * 1000
                             lock.lock()
                             pipeline.sent += 1
                             pipeline.bytes += size
@@ -853,6 +1183,9 @@
                             pipeline.leadMs.append((capture.at - capture.shown) * 1000)
                             lock.unlock()
                             queue.async {
+                                self.cancelTLSWake()
+                                self.tlsPacing.acknowledged(bytes: size, seconds: ms / 1000,
+                                                           waiting: !self.prepared.isEmpty, at: ackAt)
                                 self.sending = false
                                 self.pump()
                             }
@@ -860,13 +1193,17 @@
                     }
                 }
             }
-            // One frame may be prepared while the preceding one is in transit.
-            // Only unencoded captures are replaceable. An encoded delta is never skipped.
-            guard !encoding, prepared == nil else { return }
+            // Only unencoded captures are replaceable. A second raw frame on the wire occupies one queue place.
+            // Keep the newest capture and the union of its dirty strips until the encoder can actually start.
+            guard !encoding, tlsWake == nil, prepared.count + max(0, inFlight.count - 1) < tlsPacing.depth else { return }
             lock.lock()
             let image = latest
             latest = nil
+            let dirtyMask = pendingDirtyMask == 0 ? RetinaFrame.fullMask : pendingDirtyMask
+            pendingDirtyMask = 0
             let capture = (at: latestAt, shown: latestShown)
+            let settling = latestSettling
+            latestSettling = false
             if image != nil { pipeline.waitMs.append((CACurrentMediaTime() - latestAt) * 1000) }
             lock.unlock()
             guard let image else { return }
@@ -874,36 +1211,77 @@
             encodeQueue.async {
                 do {
                     let t0 = CACurrentMediaTime()
-                    let frame = try self.codec.encode(image)
+                    let frame = try self.codec.encode(image, dirtyHint: dirtyMask, atRest: settling)
                     let ms = (CACurrentMediaTime() - t0) * 1000
                     let scannedOnGPU = self.codec.lastScan.gpu, scan = self.codec.scanSummary
+                    let hints = self.codec.dirtyHintSummary + self.codec.captureCheckSummary, smallHint = self.codec.lastHintWasSmall
                     let photoStrips = self.codec.lastPhotoStrips, chromaStrips = self.codec.lastChromaStrips
-                    let encodedOnGPU = self.codec.lastEncodedOnGPU
+                    let encodedOnGPU = self.codec.lastEncodedOnGPU, rests = self.codec.restRefreshes
                     self.lock.lock()
+                    self.pipeline.rests += rests - self.restsSeen
+                    self.restsSeen = rests
                     if frame != nil { self.pipeline.encoded += 1 } else { self.pipeline.unchanged += 1 }
+                    let changed = frame != nil && !settling ? self.changedHandler : nil
+                    if settling {
+                        self.pipeline.settles += 1
+                        if frame != nil { self.pipeline.settleFinds += 1 }
+                    }
                     self.pipeline.encodeMs.append(ms)
                     if scannedOnGPU { self.pipeline.gpuScans += 1 }
                     if encodedOnGPU { self.pipeline.gpuEncodes += 1 }
                     self.pipeline.scan = scan
+                    self.pipeline.hints = hints
+                    if smallHint { self.pipeline.smallHints += 1 }
                     if frame != nil {
                         self.pipeline.photoStrips += photoStrips
                         self.pipeline.chromaStrips += chromaStrips
                     }
                     self.lock.unlock()
+                    changed?()
                     if frame != nil {
                         let stats = self.codec.lastCacheStats
                         self.addStash(stats)
                     }
+                    if !encodedOnGPU {
+                        self.codec.keepGPUWarm(minGap: 0.9)
+                    }
                     self.queue.async {
                         self.encoding = false
                         guard !self.isStopped else { return }
-                        self.prepared = frame
-                        self.preparedAt = CACurrentMediaTime()
-                        self.preparedCapture = capture
+                        if let frame {
+                            if self.socket != nil { self.tlsPacing.encoded(seconds: ms / 1000) }
+                            self.prepared.append(PreparedFrame(frame: frame, at: CACurrentMediaTime(), capture: capture))
+                        }
                         self.pump()
                     }
                 } catch { self.queue.async { self.failed(error) } }
             }
+        }
+        /// Sliding window, on `queue`: the viewer acknowledged a frame. Acknowledgements come in frame order, one per
+        /// frame; anything else ends the session (the frames are deltas, so none may be lost or reordered).
+        private func acknowledged(_ sequence: UInt64, phase: UInt16, at: Double) {
+            guard !isStopped else { return }
+            guard let head = inFlight.first, head.number & retinaAckSequenceMask == sequence else {
+                failed(VideoError.invalidFrame)
+                return
+            }
+            inFlight.removeFirst()
+            inFlightBytes -= head.size
+            lock.lock()
+            let t0 = head.t0
+            pipeline.sent += 1
+            pipeline.bytes += head.size
+            pipeline.transmitMs.append((at - t0) * 1000)
+            pipeline.queuedMs.append(head.queued)
+            pipeline.frameNumbers.append(head.number)
+            pipeline.hostMs.append((t0 - head.capture.at) * 1000)
+            pipeline.leadMs.append((head.capture.at - head.capture.shown) * 1000)
+            if phase != 0, head.capture.shown.isFinite { pipeline.vblankOffsets.append(at + Double(phase) / 1e6 - head.capture.shown) }
+            viewerPhase = phase
+            let report = phaseHandler
+            lock.unlock()
+            report?(phase)
+            pump()
         }
         private func transmit(_ frame: RetinaFrame, on socket: NWConnection) async throws {
             let watchdog = DispatchSource.makeTimerSource(queue: queue)
@@ -980,7 +1358,12 @@
             plainSocket?.stop()
             sendQueue.async { [plainSocket] in plainSocket?.closeClient() }
             queue.async {
-                self.prepared = nil
+                self.keepaliveTimer?.cancel()
+                self.keepaliveTimer = nil
+                self.cancelTLSWake()
+                self.prepared.removeAll()
+                self.inFlight.removeAll()
+                self.inFlightBytes = 0
                 self.listener?.cancel()
                 self.socket?.cancel()
                 self.socket = nil
@@ -1003,6 +1386,7 @@
         let number: UInt64, mask: UInt64, strips: [Data]
         /// When the 20-byte header and the last byte arrived (CACurrentMediaTime).
         let header: Double, read: Double
+        var incoming: RetinaGPUDecoder.IncomingPhotoPlanes? = nil
     }
     private final class FrameReader: @unchecked Sendable {
         typealias Frame = ReceivedFrame
@@ -1016,7 +1400,17 @@
         private var strip: UnsafeMutableRawPointer?, stripSize = 0, stripFilled = 0
         /// Bytes that arrived after the end of a frame (a host that sends ahead of the acknowledgement).
         private var backlog = Data()
-        init(_ socket: NWConnection, queue: DispatchQueue) {
+        private let decoder: RetinaGPUDecoder?
+        private var incoming: RetinaGPUDecoder.IncomingPhotoPlanes?
+        private func appendStrip(_ data: Data) {
+            if strips.isEmpty {
+                incoming = decoder?.incomingPhotoPlanes(for: data, mask: mask)
+            }
+            incoming?.append(data, at: strips.count)
+            strips.append(data)
+        }
+        init(_ socket: NWConnection, queue: DispatchQueue, decoder: RetinaGPUDecoder?) {
+            self.decoder = decoder?.device.hasUnifiedMemory == false ? decoder : nil
             self.socket = socket
             self.queue = queue
         }
@@ -1062,9 +1456,6 @@
             var complete = false, invalid = false
             data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
                 guard let base = buffer.baseAddress else { return }
-                // A chunk of this size is heap storage that lives as long as `data` does (small Data is stored
-                // inline, and its pointer is only good inside this closure).
-                let stable = buffer.count >= 4096
                 var at = 0
                 while at < buffer.count {
                     if complete {
@@ -1079,7 +1470,7 @@
                         stripFilled += take
                         at += take
                         if stripFilled == stripSize {
-                            strips.append(Data(bytesNoCopy: strip, count: stripSize, deallocator: .free))
+                            appendStrip(Data(bytesNoCopy: strip, count: stripSize, deallocator: .free))
                             self.strip = nil
                             left -= 1
                             complete = left == 0
@@ -1109,11 +1500,10 @@
                             invalid = true
                             return
                         }
-                        if stable, buffer.count - at >= n {
-                            // The whole strip is in this chunk (most are: chunks run to megabytes): hand the decoder
-                            // the chunk's own bytes. The strip keeps the chunk alive.
-                            strips.append(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + at), count: n,
-                                               deallocator: .custom { _, _ in withExtendedLifetime(data) {} }))
+                        if buffer.count - at >= n {
+                            // Retain the Data slice itself so its storage outlives this receive callback.
+                            let start = data.startIndex + at
+                            appendStrip(data[start..<(start + n)])
                             at += n
                             left -= 1
                             complete = left == 0
@@ -1135,7 +1525,8 @@
                 return true
             }
             guard complete else { return false }
-            let frame = Frame(number: number, mask: mask, strips: strips, header: headerAt, read: CACurrentMediaTime())
+            let frame = Frame(number: number, mask: mask, strips: strips, header: headerAt, read: CACurrentMediaTime(), incoming: incoming)
+            incoming = nil
             strips = []
             inHeader = true
             smallNeed = 20
@@ -1145,13 +1536,13 @@
         }
     }
 
-    /// The plain-TCP pixel stream on a BSD socket (`retina.socketReader`, default on; TLS sessions stay on
+    /// The direct-cable pixel stream on a BSD socket (TLS sessions stay on
     /// NWConnection). One thread receives straight into a frame-sized buffer and parses it in place, so every strip
     /// is contiguous where the kernel put it: no copy in user space at all, and the buffers are reused, so the
     /// kernel writes into pages that are already mapped. `FrameReader` on NWConnection still copies the strips that
     /// straddle two chunks (a third of the bytes at full rate) on the queue that reads the socket.
     private final class SocketReader: @unchecked Sendable {
-        private struct Address {
+        struct Address {
             var storage = sockaddr_storage()
             var length: socklen_t = 0
             var family: Int32 = 0
@@ -1190,7 +1581,8 @@
                     arena.touched = Arena.keep
                 }
                 lock.lock()
-                if free.count < 3 { free.append(arena) }
+                // Four with the sliding window: one frame decoding, two read and waiting, one being filled.
+                if free.count < 4 { free.append(arena) }
                 lock.unlock()
             }
         }
@@ -1214,26 +1606,29 @@
         private let sendLock = NSLock()
         private var closed = false
         let loopback: Bool
+        /// The host runs the sliding window: acknowledgements carry the windowed word.
+        private let pipeWindow: Bool
 
-        /// nil when `host` (or `localHost`) is not a literal address this socket can be given: the caller then
-        /// uses NWConnection.
-        init?(host: NWEndpoint.Host, port: UInt16, localHost: NWEndpoint.Host?, secret: Data) {
-            guard let remote = Self.address(host, port: port) else { return nil }
+        /// An unusable endpoint refuses the clear-video ticket.
+        init?(host: NWEndpoint.Host, port: UInt16, localHost: NWEndpoint.Host?, route: RetinaCableRoute, secret: Data, pipeWindow: Bool = false) {
+            guard let remote = Self.address(host, port: port, interfaceIndex: route.index) else { return nil }
             var local: Address?
             if let localHost {
-                guard let bound = Self.address(localHost, port: 0), bound.family == remote.family else { return nil }
+                guard let bound = Self.address(localHost, port: 0, interfaceIndex: route.index), bound.family == remote.family else { return nil }
                 local = bound
             }
             let fd = socket(remote.family, SOCK_STREAM, 0)
             guard fd >= 0 else { return nil }
+            guard route.bindInterface(fd, family: remote.family) else { close(fd); return nil }
             self.fd = fd
             loopback = remote.loopback
+            self.pipeWindow = pipeWindow
             func set(_ level: Int32, _ name: Int32, _ value: Int32) {
                 var v = value
                 setsockopt(fd, level, name, &v, socklen_t(MemoryLayout<Int32>.size))
             }
             set(SOL_SOCKET, SO_NOSIGPIPE, 1)
-            set(SOL_SOCKET, SO_RCVBUF, 4 << 20)
+            setBestSocketBuf(fd, SO_RCVBUF)
             set(IPPROTO_TCP, TCP_NODELAY, 1)
             // The same keepalive as `SessionTLS.plainParameters`: a dead peer ends the read within 5 s.
             set(SOL_SOCKET, SO_KEEPALIVE, 1)
@@ -1246,7 +1641,7 @@
             thread.start()
         }
 
-        private static func address(_ host: NWEndpoint.Host, port: UInt16) -> Address? {
+        static func address(_ host: NWEndpoint.Host, port: UInt16, interfaceIndex: UInt32) -> Address? {
             var out = Address()
             switch host {
             case .ipv4(let a):
@@ -1265,9 +1660,9 @@
                 sin.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
                 sin.sin6_family = sa_family_t(AF_INET6)
                 sin.sin6_port = port.bigEndian
-                guard a.rawValue.count == 16 else { return nil }
-                a.rawValue.withUnsafeBytes { memcpy(&sin.sin6_addr, $0.baseAddress!, 16) }
-                sin.sin6_scope_id = UInt32(a.interface?.index ?? 0)
+                guard let raw = RetinaCableRoute.literal(host), raw.count == 16 else { return nil }
+                raw.withUnsafeBytes { memcpy(&sin.sin6_addr, $0.baseAddress!, 16) }
+                sin.sin6_scope_id = a.isLinkLocal ? interfaceIndex : 0
                 // A link-local address means nothing without its interface.
                 if a.isLinkLocal, sin.sin6_scope_id == 0 { return nil }
                 memcpy(&out.storage, &sin, MemoryLayout<sockaddr_in6>.size)
@@ -1275,8 +1670,8 @@
                 out.family = AF_INET6
                 out.loopback = a.isLoopback
             case .name(let name, _):
-                if let a = IPv4Address(name) { return address(.ipv4(a), port: port) }
-                if let a = IPv6Address(name) { return address(.ipv6(a), port: port) }
+                if let a = IPv4Address(name) { return address(.ipv4(a), port: port, interfaceIndex: interfaceIndex) }
+                if let a = IPv6Address(name) { return address(.ipv6(a), port: port, interfaceIndex: interfaceIndex) }
                 return nil
             @unknown default:
                 return nil
@@ -1312,9 +1707,9 @@
                 lock.unlock()
             }
         }
-        /// The 8-byte acknowledgement. Returns the error, if any.
-        func acknowledge(_ sequence: UInt64) -> Error? {
-            var word = sequence.bigEndian
+        /// The 8-byte acknowledgement (`retinaAckWord`). Returns the error, if any.
+        func acknowledge(_ sequence: UInt64, phaseMicros: UInt16 = 0) -> Error? {
+            var word = retinaAckWord(sequence, phaseMicros: phaseMicros, windowed: pipeWindow).bigEndian
             return withUnsafeBytes(of: &word) { send($0) }
         }
         private func send(_ bytes: UnsafeRawBufferPointer) -> Error? {
@@ -1434,8 +1829,18 @@
         /// full-screen change on the iMac (a 55 fps ceiling). `defaults write net.dualscreen.legacydisplay
         /// retina.pipelinedAck -bool NO` restores acknowledge-after-decode.
         public static var pipelinedAck = UserDefaults.standard.object(forKey: "retina.pipelinedAck") as? Bool ?? true
-        /// Announce plain TCP for the pixel stream (`retina.plainTCP -bool NO` keeps TLS).
-        public static var announcesPlain: Bool { UserDefaults.standard.object(forKey: "retina.plainTCP") as? Bool ?? true }
+        /// Announce `RetinaTicket.pipeWindow` (`retina.pipeWindow -bool NO` keeps stop-and-wait). Only with the
+        /// pipelined acknowledgement of the GPU path: there a frame is acknowledged before its own decode, so two
+        /// frames ahead of the decoder are all a host with the window can make this viewer hold.
+        public static var announcesPipeWindow: Bool {
+            pipelinedAck && gpuDecode && !gpuUnavailable
+                && (UserDefaults.standard.object(forKey: "retina.pipeWindow") as? Bool ?? true)
+        }
+        /// Announce `RetinaTicket.motionV2` (`retina.motionV2 -bool NO` turns it off).
+        public static var announcesMotionV2: Bool { supportsPhotoCPU && (UserDefaults.standard.object(forKey: "retina.motionV2") as? Bool ?? true) }
+        /// Opt in to clear pixel data only after verifying the paired direct Thunderbolt route.
+        public static let allowPlainKey = "retina.allowDirectThunderbolt"
+        public static var announcesPlain: Bool { UserDefaults.standard.bool(forKey: allowPlainKey) }
         /// Ask for rank words (`retina.photoRank -bool NO` turns them off). On since 0.9.8: over the cable with the
         /// real viewer on the iMac, the read is what bounds heavy video, and rank words are a fifth fewer bytes with
         /// far fewer planes to unpack. Full-screen video of 17 MB a frame: 13.4 MB, read 15.2 -> 10.2 ms, the CPU
@@ -1454,9 +1859,11 @@
                 && (UserDefaults.standard.object(forKey: "retina.chromaTiles") as? Bool ?? true)
         }
         /// Announce photo records (`retina.photoFilter -bool NO` turns them off).
-        /// On Intel only with AVX2 and BMI2: the display app's photo code is built for them (`Tools/package-legacy.py`).
+        /// Keep the expensive photo modes opt-in by CPU capability on older Intel displays.
         public static var announcesPhoto: Bool {
-            guard UserDefaults.standard.object(forKey: "retina.photoFilter") as? Bool ?? true else { return false }
+            (UserDefaults.standard.object(forKey: "retina.photoFilter") as? Bool ?? true) && supportsPhotoCPU
+        }
+        private static var supportsPhotoCPU: Bool {
             #if arch(x86_64)
             func has(_ name: String) -> Bool {
                 var flag: Int32 = 0, size = MemoryLayout<Int32>.size
@@ -1470,8 +1877,6 @@
         /// The stream: an NWConnection, or for a plain-TCP session a BSD socket (`SocketReader`).
         private let conn: NWConnection?
         private let plainSocket: SocketReader?
-        /// `retina.socketReader -bool NO` keeps plain-TCP sessions on NWConnection.
-        static let socketReader = UserDefaults.standard.object(forKey: "retina.socketReader") as? Bool ?? true
         private let queue = DispatchQueue(label: "net.dualscreen.retina.viewer", qos: .userInteractive)
         private let state = ViewerState()
         private final class ViewerState: @unchecked Sendable {
@@ -1494,8 +1899,18 @@
         /// retina.gpuDecode -bool NO` keeps the CPU decoder).
         public static var gpuDecode = UserDefaults.standard.object(forKey: "retina.gpuDecode") == nil
             || UserDefaults.standard.bool(forKey: "retina.gpuDecode")
-        /// Set when a GPU decoder could not be created; later sessions then neither try it nor announce the stash.
-        public static var gpuUnavailable = false
+        private static let gpuRetryLock = NSLock()
+        private static var retryGPUAfter = 0.0
+        private static var gpuUnavailable: Bool {
+            gpuRetryLock.lock()
+            defer { gpuRetryLock.unlock() }
+            return CACurrentMediaTime() < retryGPUAfter
+        }
+        private static func deferGPURetry() {
+            gpuRetryLock.lock()
+            retryGPUAfter = CACurrentMediaTime() + 30
+            gpuRetryLock.unlock()
+        }
         /// Announce `RetinaTicket.stripCache` (`defaults write <app> retina.stripCache -bool NO` turns it off).
         /// Announce `RetinaTicket.gpuLZ4` (opt-in: `defaults write <app> retina.gpuLZ4 -bool YES`). Measured on a
         /// 2017 iMac it trades ~25-35% more wire bytes for less iMac CPU; the decode gain depends on GPU clocks.
@@ -1536,27 +1951,39 @@
         private static let readPriority = TaskPriority(
             rawValue: UInt8(clamping: UserDefaults.standard.object(forKey: "retina.readPriority") as? Int ?? 0x21))
         public var decodesOnGPU: Bool { gpuCodec != nil }
+        /// The channel runs the sliding window: this viewer announced it and the host's ticket carries it.
+        public let pipeWindow: Bool
+        /// `pipeWindow`: this viewer announced `RetinaTicket.pipeWindow` (it takes effect when the ticket carries it
+        /// too). `ackPhase`: the VBlank phase in microseconds for the windowed acknowledgement of the frame being
+        /// acknowledged (reserved; 0 without it).
         public init(
-            host: NWEndpoint.Host, localHost: NWEndpoint.Host? = nil, ticket: RetinaTicket,
+            host: NWEndpoint.Host, localHost: NWEndpoint.Host? = nil, ticket: RetinaTicket, plainRoute: RetinaCableRoute? = nil,
             gpu: (device: MTLDevice, queue: MTLCommandQueue)? = nil, stripCache: Bool = false, gpuLZ4: Bool = false,
+            pipeWindow: Bool = false, ackPhase: (@Sendable () -> UInt16)? = nil,
             presentGPU: (@MainActor (RetinaGPUFrame, Int, String) -> Void)? = nil,
             present: @escaping @MainActor (CVPixelBuffer, Int, String) -> Void, failure: @escaping (Error) -> Void
         ) {
             decodeQueue = DispatchQueue(label: "net.dualscreen.retina.decode", qos: Self.decodeQoS(plain: ticket.plain))
             let state = self.state
-            let plainSocket = ticket.plain && Self.socketReader
-                ? SocketReader(host: host, port: ticket.port, localHost: localHost, secret: ticket.secret) : nil
+            let windowed = pipeWindow && ticket.pipeWindow
+            self.pipeWindow = windowed
+            let plainSocket = ticket.plain ? plainRoute.flatMap { route in
+                guard RetinaCableRoute.literal(route.peer) == RetinaCableRoute.literal(host) else { return nil as SocketReader? }
+                return SocketReader(host: route.peer, port: ticket.port, localHost: route.local, route: route,
+                                    secret: ticket.secret, pipeWindow: windowed)
+            } : nil
             self.plainSocket = plainSocket
+            if ticket.plain && plainSocket == nil {
+                conn = nil
+                failure(NWError.posix(.EACCES))
+                return
+            }
             var socket: NWConnection?
             if plainSocket == nil {
-                let parameters = ticket.plain
-                    ? SessionTLS.plainParameters(keepalive: true)
-                    : SessionTLS.parameters(identity: "DualScreen-RGB10-v2", secret: ticket.secret, keepalive: true)
+                let parameters = SessionTLS.parameters(identity: "DualScreen-RGB10-v2", secret: ticket.secret, keepalive: true)
                 if let localHost { parameters.requiredLocalEndpoint = .hostPort(host: localHost, port: .any) }
                 let conn = NWConnection(host: host, port: NWEndpoint.Port(rawValue: ticket.port)!, using: parameters)
                 socket = conn
-                // Plain TCP: identify ourselves with the secret before anything else (queued until the connection is ready).
-                if ticket.plain { conn.send(content: ticket.secret, completion: .contentProcessed { if $0 != nil { conn.cancel() } }) }
                 let deadline = DispatchWorkItem { [weak conn] in conn?.cancel() }
                 queue.asyncAfter(deadline: .now() + 10, execute: deadline)
                 conn.stateUpdateHandler = { status in
@@ -1574,10 +2001,12 @@
                 plainSocket?.cancel()
             }
             let acknowledge: @Sendable (UInt64, @escaping @Sendable (Error?) -> Void) -> Void = { [socket] sequence, done in
+                let phase = windowed ? ackPhase?() ?? 0 : 0
                 if let plainSocket {
-                    done(plainSocket.acknowledge(sequence))
+                    done(plainSocket.acknowledge(sequence, phaseMicros: phase))
                 } else {
-                    socket?.send(content: word(sequence), completion: .contentProcessed { done($0) })
+                    socket?.send(content: word(retinaAckWord(sequence, phaseMicros: phase, windowed: windowed)),
+                                 completion: .contentProcessed { done($0) })
                 }
             }
             @Sendable func acknowledged(_ sequence: UInt64) async throws {
@@ -1585,7 +2014,7 @@
                     acknowledge(sequence) { if let error = $0 { c.resume(throwing: error) } else { c.resume() } }
                 }
             }
-            let gpuCodec = RetinaVideoViewer.gpuDecode && presentGPU != nil
+            let gpuCodec = RetinaVideoViewer.gpuDecode && !Self.gpuUnavailable && presentGPU != nil
                 ? gpu.flatMap {
                     RetinaGPUDecoder(device: $0.device, queue: $0.queue,
                                      cacheSlots: stripCache ? RetinaStripCache.defaultSlots : 0, chunks: gpuLZ4,
@@ -1595,53 +2024,54 @@
             // The host was told this viewer reads stash records, which only the GPU decoder does: without it, fail
             // this session; the next one connects without the stash on the CPU decoder.
             let unusable = (stripCache || gpuLZ4) && gpuCodec == nil
-            if presentGPU != nil && RetinaVideoViewer.gpuDecode && gpuCodec == nil {
-                RetinaVideoViewer.gpuUnavailable = true
+            if presentGPU != nil && RetinaVideoViewer.gpuDecode && !Self.gpuUnavailable && gpuCodec == nil {
+                RetinaVideoViewer.deferGPURetry()
             }
             let decodeQueue = self.decodeQueue
             let decodeFailure = FailureBox()
-            let frames = Self.frameReader ? socket.map { FrameReader($0, queue: queue) } : nil
+            let frames = Self.frameReader ? socket.map { FrameReader($0, queue: queue, decoder: gpuCodec) } : nil
             Task(priority: Self.readPriority) { [socket] in
                 let codec = RetinaFastDecoder(depth8: ticket.depth8)
                 let input = socket.map { BufferedReader($0) }
                 do {
                     if unusable { throw VideoError.invalidFrame }
                     while true {
-                        let tHeader: Double, tRead: Double, seq: UInt64, mask: UInt64
-                        var strips = [Data]()
+                        let received: ReceivedFrame
                         if let plainSocket {
-                            let next = try await plainSocket.next()
-                            (tHeader, tRead, seq, mask, strips) = (next.header, next.read, next.number, next.mask, next.strips)
+                            received = try await plainSocket.next()
                         } else if let frames {
-                            let next = try await frames.next()
-                            (tHeader, tRead, seq, mask, strips) = (next.header, next.read, next.number, next.mask, next.strips)
+                            received = try await frames.next()
                         } else {
                             guard let input else { throw VideoError.invalidFrame }
                             let header = try await input.read(20)
-                            tHeader = CACurrentMediaTime()
-                            seq = number(header, at: 4)
-                            mask = number(header, at: 12)
+                            let tHeader = CACurrentMediaTime()
+                            let seq: UInt64 = number(header, at: 4)
+                            let mask: UInt64 = number(header, at: 12)
                             guard header.prefix(4) == Data("DR20".utf8), mask != 0, mask & ~RetinaFrame.fullMask == 0 else {
                                 throw VideoError.invalidFrame
                             }
+                            var strips = [Data]()
                             for _ in 0..<mask.nonzeroBitCount {
                                 let n = Int(number(try await input.read(4)) as UInt32)
                                 guard (1...RetinaFrame.stripBytes).contains(n) else { throw VideoError.invalidFrame }
                                 strips.append(try await input.read(n))
                             }
-                            tRead = CACurrentMediaTime()
+                            received = ReceivedFrame(number: seq, mask: mask, strips: strips, header: tHeader, read: CACurrentMediaTime())
                         }
+                        let (seq, mask, strips) = (received.number, received.mask, received.strips)
+                        let (tHeader, tRead) = (received.header, received.read)
                         let frame = try RetinaFrame(number: seq, mask: mask, strips: strips)
                         let path = socket?.currentPath
                         // A plain-TCP session is only offered on a wired link (the viewer announces it there), so
                         // the socket path, which has no NWPath to ask, is the cable unless it is a loopback test.
-                        let route0 =
+                        let interfaceLabel =
                             plainSocket != nil
                             ? (plainSocket?.loopback == true ? "Loopback" : "Ethernet / Thunderbolt")
                             : path?.usesInterfaceType(.loopback) == true
                             ? "Loopback"
                             : (path?.usesInterfaceType(.wiredEthernet) == true
                                 ? "Ethernet / Thunderbolt" : (path?.usesInterfaceType(.wifi) == true ? "Wi-Fi" : "IP"))
+                        let route0 = interfaceLabel + (ticket.plain ? " · TCP (" + NSLocalizedString("retina.unencrypted", comment: "") + ")" : " · TLS")
                         if let gpuCodec, let presentGPU, RetinaVideoViewer.pipelinedAck {
                             // Wait for the previous frame's decode (the serial decode queue drains up to here), queue
                             // this one and acknowledge at once: the host sends the next frame while this one decodes.
@@ -1663,7 +2093,7 @@
                             let count = mask.nonzeroBitCount
                             decodeQueue.async {
                                 do {
-                                    let decoded = try gpuCodec.decode(frame)
+                                    let decoded = try gpuCodec.decode(frame, incoming: received.incoming)
                                     decoded.timing = RetinaTiming(header: tHeader, read: tRead, decoded: CACurrentMediaTime(),
                                                                   strips: count, number: seq)
                                     DispatchQueue.main.async {
@@ -1681,7 +2111,7 @@
                             // GPU path: the frame is rebuilt in VRAM; the decoder blocks only on the pin of frame n-2
                             // (released once that frame has been replaced on screen and its draw has completed).
                             let decoded = try await withCheckedThrowingContinuation { done in
-                                decodeQueue.async { done.resume(with: Result { try gpuCodec.decode(frame) }) }
+                                decodeQueue.async { done.resume(with: Result { try gpuCodec.decode(frame, incoming: received.incoming) }) }
                             }
                             decoded.timing = RetinaTiming(header: tHeader, read: tRead, decoded: CACurrentMediaTime(),
                                                           strips: mask.nonzeroBitCount, number: seq)

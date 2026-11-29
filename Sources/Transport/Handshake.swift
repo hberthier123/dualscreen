@@ -21,8 +21,8 @@ public struct MachineIdentity {
     /// 0600 file in Application Support and read from there afterwards.
     public static var developmentFile: URL? {
         guard UserDefaults.standard.bool(forKey: "identity.file") else { return nil }
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/DualScreen", isDirectory: true)
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let dir = support.appendingPathComponent("DualScreen", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         return dir
@@ -144,14 +144,43 @@ final class PacketProtection {
     }
 
     func seal(_ data: Data) throws -> Data {
+        try seal(outerPrefix: nil, innerType: nil, body: data)
+    }
+
+    func sealPacket(outerType: UInt8, innerType: UInt8, body: Data) throws -> Data {
+        try seal(outerPrefix: outerType, innerType: innerType, body: body)
+    }
+
+    private func seal(outerPrefix: UInt8?, innerType: UInt8?, body: Data) throws -> Data {
         guard counter < UInt64.max else { throw LinkError.closed }
         let seq = counter
         counter += 1
-        let header = withUnsafeBytes(of: seq.bigEndian) { Data($0) }
-        let nonce = try ChaChaPoly.Nonce(data: Data(count: 4) + header)
-        let box = try ChaChaPoly.seal(
-            data, using: Self.key(sendRoot, counter: seq, cache: &sendCache), nonce: nonce, authenticating: header)
-        return header + box.ciphertext + box.tag
+        var seqBE = seq.bigEndian
+        var nonceBytes = [UInt8](repeating: 0, count: 12)
+        withUnsafeBytes(of: &seqBE) { src in
+            for i in 0..<8 { nonceBytes[4 + i] = src[i] }
+        }
+        let nonce = try ChaChaPoly.Nonce(data: nonceBytes)
+        let key = Self.key(sendRoot, counter: seq, cache: &sendCache)
+        let box: ChaChaPoly.SealedBox
+        if let innerType {
+            var plain = Data(capacity: 1 + body.count)
+            plain.append(innerType)
+            plain.append(body)
+            box = try withUnsafeBytes(of: &seqBE) { hdr in
+                try ChaChaPoly.seal(plain, using: key, nonce: nonce, authenticating: hdr)
+            }
+        } else {
+            box = try withUnsafeBytes(of: &seqBE) { hdr in
+                try ChaChaPoly.seal(body, using: key, nonce: nonce, authenticating: hdr)
+            }
+        }
+        var out = Data(capacity: (outerPrefix == nil ? 0 : 1) + 8 + box.ciphertext.count + 16)
+        if let outerPrefix { out.append(outerPrefix) }
+        withUnsafeBytes(of: &seqBE) { out.append(contentsOf: $0) }
+        out.append(box.ciphertext)
+        out.append(box.tag)
+        return out
     }
 
     func open(_ packet: Data) throws -> Data {

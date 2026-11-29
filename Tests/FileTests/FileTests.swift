@@ -112,7 +112,7 @@ final class FileTests: XCTestCase {
         do {
             _ = try await client.upload(nil, to: "document", replacing: original)
             XCTFail("stale update accepted")
-        } catch {}
+        } catch FileFailure.duplicate {}
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("document")), bytes)
         XCTAssertFalse(try fm.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix(".dualscreen-incoming-") })
     }

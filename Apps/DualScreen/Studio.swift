@@ -49,18 +49,19 @@
         }
         func save() {
             guard let image, let original = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                notice = "save.failed"
                 return
             }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.png]
             panel.nameFieldStringValue = "DualScreen.png"
             guard panel.runModal() == .OK, let url = panel.url else { return }
-            let size = image.size
+            let size = CGSize(width: original.width, height: original.height)
             guard
                 let ctx = CGContext(
                     data: nil, width: original.width, height: original.height, bitsPerComponent: 8, bytesPerRow: 0,
                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return }
+            else { notice = "save.failed"; return }
             ctx.draw(original, in: CGRect(origin: .zero, size: size))
             ctx.setStrokeColor(NSColor.systemOrange.cgColor)
             ctx.setLineWidth(size.width / 250)
@@ -72,12 +73,11 @@
                 }
                 ctx.strokePath()
             }
-            if let cg = ctx.makeImage(),
+            guard let cg = ctx.makeImage(),
                 let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
-            {
-                CGImageDestinationAddImage(dest, cg, nil)
-                if !CGImageDestinationFinalize(dest) { notice = "save.failed" }
-            }
+            else { notice = "save.failed"; return }
+            CGImageDestinationAddImage(dest, cg, nil)
+            if !CGImageDestinationFinalize(dest) { notice = "save.failed" }
         }
         func record(gif: Bool) async {
             guard capture == nil else { return }

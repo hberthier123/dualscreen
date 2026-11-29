@@ -8,6 +8,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
+versions = dict(line.split("=", 1) for line in (root / "Apps/Release.xcconfig").read_text().splitlines())
 def run(*args):
     subprocess.run([str(x) for x in args],check=True)
 
@@ -26,7 +27,8 @@ with tempfile.TemporaryDirectory(dir=root/".build") as work:
         shutil.copytree(language,resources/language.name)
     info=dict(CFBundleName="DualScreen Display",CFBundleDisplayName="DualScreen Legacy Display",
               CFBundleIdentifier="net.dualscreen.legacydisplay",CFBundleExecutable=exe.name,
-              CFBundlePackageType="APPL",CFBundleIconFile="DualScreen.icns",CFBundleVersion="46",CFBundleShortVersionString="0.11.7",
+              CFBundlePackageType="APPL",CFBundleIconFile="DualScreen.icns",CFBundleVersion=versions["DS_DISPLAY_BUILD"],
+              CFBundleShortVersionString=versions["DS_DISPLAY_VERSION"],
               CFBundleDevelopmentRegion="en",LSMinimumSystemVersion="10.15.7",NSHighResolutionCapable=True,
               NSBonjourServices=["_dualscreen._udp"],NSLocalNetworkUsageDescription="Find and connect to the computer sharing its display.")
     (app/"Contents/Info.plist").write_bytes(plistlib.dumps(info))
@@ -38,20 +40,17 @@ with tempfile.TemporaryDirectory(dir=root/".build") as work:
             'module CRetinaPhoto { header "'+str(root/"Sources/CRetinaPhoto/include/retina_photo.h")+'" export * }\n')
         obj=d/"kcp.o"
         run("xcrun","clang","-O2","-target",triple,"-I","Sources/CKCP/include","-c","Sources/CKCP/ikcp.c","-o",obj)
-        # Photo codec: AVX2 on Intel halves the viewer's inverse bit transpose (25 -> 12 ms per 5K frame on an
-        # i5-7500) and BMI2 (pdep) expands the sparse planes; RetinaVideoViewer.announcesPhoto only offers the codec
-        # on CPUs that have both.
         photo=[]
         for source in ["retina_photo","retina_interval","bitshuffle_core","iochain"]:
             photo.append(d/(source+".o"))
-            run("xcrun","clang","-O2","-w","-target",triple,*(["-mavx2","-mbmi2"] if arch=="x86_64" else []),"-I","Sources/CRetinaPhoto/include",
+            run("xcrun","clang","-O2","-w","-target",triple,"-I","Sources/CRetinaPhoto/include",
                 "-I","Sources/CRetinaPhoto","-c","Sources/CRetinaPhoto/"+source+".c","-o",photo[-1])
         swift=["xcrun","swiftc","-O","-swift-version","5","-target",triple,"-I",d,"-L",d]
         for module in ["Wire","Media","Transport"]:
             run(*swift,"-parse-as-library","-emit-library","-static","-emit-module","-emit-module-path",d/(module+".swiftmodule"),
                 "-module-name",module,*sorted(Path("Sources",module).glob("*.swift")),"-o",d/("lib"+module+".a"))
         binary=d/"display"
-        run(*swift,"-parse-as-library","Apps/LegacyDisplay/main.swift","Apps/DualScreen/DisplayReceiver.swift","Apps/DualScreen/Surface.swift",
+        run(*swift,"-parse-as-library",*sorted(Path("Apps/LegacyDisplay").glob("*.swift")),"Apps/DualScreen/DisplayReceiver.swift","Apps/DualScreen/Surface.swift",
             "-lMedia","-lTransport","-lWire","-framework","AudioToolbox",obj,*photo,"-o",binary)
         binaries.append(binary)
     run("xcrun","lipo","-create",*binaries,"-output",exe)

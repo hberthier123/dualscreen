@@ -134,13 +134,13 @@ public final class AudioPlayback {
             guard let self else { return }
             self.player.stop()
             self.slots = DispatchSemaphore(value: 6)
-            #if os(iOS)
-                try? AVAudioSession.sharedInstance().setActive(true)
-            #endif
             do {
+                #if os(iOS)
+                    try AVAudioSession.sharedInstance().setActive(true)
+                #endif
                 if !self.engine.isRunning { try self.engine.start() }
                 self.player.play()
-            } catch {}
+            } catch { NSLog("DualScreen audio restart: %@", error.localizedDescription) }
         }
     }
     public func play(_ pcm: Data) { control.sync { schedule(pcm) } }

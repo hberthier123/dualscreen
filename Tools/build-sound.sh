@@ -34,7 +34,7 @@ mkdir "$stage/scripts"
 cat > "$stage/scripts/postinstall" <<'POSTINSTALL'
 #!/bin/sh
 # An offline target volume will pick up the HAL driver on its next boot.
-if [ "$3" = "/" ]; then /bin/launchctl kickstart -k system/com.apple.audio.coreaudiod; fi
+if [ "$3" = "/" ]; then exec /bin/launchctl kickstart -k system/com.apple.audio.coreaudiod; fi
 exit 0
 POSTINSTALL
 chmod 755 "$stage/scripts/postinstall"

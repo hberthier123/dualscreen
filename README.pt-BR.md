@@ -6,6 +6,14 @@ O DualScreen transforma um segundo Mac, iPad ou iPhone em tela para um Mac. O re
 
 > **Licença: código-fonte disponível, não é código aberto.** MIT + Commons Clause. Você pode usar, copiar, modificar e redistribuir, inclusive dentro de uma empresa, mas não pode vender o software nem um produto ou serviço cujo valor venha dele (inclusive hospedagem, consultoria e suporte cobrados). Veja [LICENSE](LICENSE) (texto oficial em inglês) e o [resumo em português](LICENSE.pt-BR.md). Componentes de terceiros mantêm as próprias licenças: [NOTICE.md](NOTICE.md).
 
+## Versão atual
+
+Instale o **DualScreen 5K Host 0.7.33 (build 69)** no Mac que compartilha a tela e o **Legacy Display 0.11.20 (build 59)** no iMac. Os dois ZIPs contêm apps universais para Macs com Intel ou Apple silicon. [Baixar os dois apps](https://github.com/hberthier123/dualscreen/releases/tag/host-0.7.33-viewer-0.11.20)
+
+Com o iMac conectado, abra **Perfil de cor do iMac** no menu do host ou em **Ajustes → Tela remota**. Escolha um dos perfis ICC instalados no iMac ou selecione **Padrão da tela** para voltar ao perfil de fábrica do painel. O mesmo controle está na janela do Legacy Display.
+
+No iMac 5K de 2017, o teste pelo menu do host alternou do sRGB para o perfil de fábrica e voltou ao sRGB. O ColorSync confirmou a restauração do perfil ICC original. O vídeo usou TLS sobre Thunderbolt Bridge. A suíte da versão teve 113 testes aprovados e três testes opcionais pulados.
+
 ## Situação
 
 Desenvolvido e medido em **um único par de máquinas**: um MacBook Pro de 16 polegadas (M4 Pro, macOS 15) como host e um iMac 5K de 27 polegadas de 2017 (i5-7500, Radeon Pro 570, macOS 13) como visualizador, ligados por um cabo Thunderbolt. Nada além disso foi testado. O app iOS, as extensões do Finder e da câmera, as sessões remotas pelo relay e as atualizações de software estão no código, mas não foram exercitados no trabalho descrito abaixo.
@@ -38,7 +46,7 @@ Decodificação na GPU + apresentação por blit apenas de faixas alteradas no i
 | Vídeo 5K em tela cheia 60 Hz | 6,51 / 6,80 ms | 2,49 ms |
 
 - **Exatidão bit a bit e nitidez de texto são verificadas, não supostas.** Todos os 57 testes de release (`swift test -c release`, 3 benchmarks opcionais ignorados, 0 falhas) validam paridade bit a bit entre `RetinaDecoder`, `RetinaFastDecoder`, `RetinaGPUDecoder` e `RetinaGPUPresenter`, preservação 4:4:4 sem perdas de texto/UI nos modos Smart (`smart422`, `smart420`, `smart420LowBandwidth`) e zero deriva entre trocas ao vivo de CPU↔GPU e modo de qualidade.
-- **O cabo carrega cerca de 14 Gbit/s** com TCP simples e cerca de 9,6 Gbit/s com TLS; por isso a sessão pelo cabo usa TCP simples (veja [Segurança](#segurança)).
+- **Nessas medições**, a vazão do cabo chegou a cerca de 14 Gbit/s com TCP simples e 9,6 Gbit/s com TLS.
 - **Não medido:** outros Macs, sessões por Wi-Fi, iPad/iPhone, latência de ponta a ponta entre a tecla e o vidro.
 
 Como o caminho 5K funciona e todas as opções que o alteram: [docs/5k-pipeline.pt-BR.md](docs/5k-pipeline.pt-BR.md).
@@ -54,7 +62,7 @@ Como o caminho 5K funciona e todas as opções que o alteram: [docs/5k-pipeline.
 | Extensões | `Apps/Extensions` | File Provider (Finder), câmera virtual, driver de microfone virtual ([GPL-3.0](Apps/Extensions/DualScreenSound)). |
 | Relay | `Relay` | Relay WebSocket opcional em Node.js para sessões remotas. |
 
-Os binários não ficam no repositório: compile como descrito abaixo. Os pacotes para Mac são compilações de desenvolvimento com assinatura ad hoc. A extensão de câmera e a integração com o Finder exigem uma compilação assinada por um time com os entitlements certos; o navegador de arquivos embutido funciona sem elas. O instalador opcional do microfone virtual reinicia o Core Audio quando instalado.
+Os apps para Mac disponíveis para download têm assinatura ad hoc. A extensão de câmera e a integração com o Finder exigem uma compilação assinada por um time com os entitlements certos; o navegador de arquivos embutido funciona sem elas. O instalador opcional do microfone virtual reinicia o Core Audio quando instalado.
 
 ## Iniciar uma sessão local
 
@@ -69,9 +77,9 @@ Para acesso a arquivos pelo Finder ou pelo app, escolha a pasta no dispositivo q
 
 ## O iMac 5K de 27 polegadas como tela
 
-1. Dê endereços fixos aos dois Macs no Thunderbolt Bridge (por exemplo 10.77.0.1 e 10.77.0.2, /24), para o IPv4 funcionar assim que o cabo for ligado.
+1. Ligue os Macs por um cabo Thunderbolt e ative o Thunderbolt Bridge nos dois. O Legacy Display pode encontrar o host pelo Bonjour.
 2. Abra o **DualScreen 5K Host** no Mac que compartilha e ative-o em **Gravação de Tela e Áudio do Sistema**; ele tem entrada de permissão e preferências próprias.
-3. Abra o Legacy Display no iMac, selecione **Receive native 5K · Maximum quality** e conecte. No visualizador moderno para Mac a opção fica em Ajustes. O perfil cria uma área de trabalho estendida de 2560 × 1440 com imagem de 5120 × 2880 a 60 Hz. Sob carga, mantém a imagem em cores completas e envia a captura mais recente. O modo de vídeo compatível continua disponível para hosts antigos.
+3. Abra o Legacy Display no iMac, selecione **Receber 5K nativo** e conecte. No visualizador moderno para Mac a opção fica em Ajustes. O perfil cria uma área de trabalho estendida de 2560 × 1440 com imagem de 5120 × 2880 a 60 Hz. O modo padrão, **Texto Nítido · Vídeo 4:2:2**, pode reduzir a resolução de cor no vídeo. Para preservar toda a resolução de cor em cada faixa, escolha **Sem perdas 4:4:4** no menu do host. O modo de vídeo compatível continua disponível para hosts antigos.
 4. O visualizador ocupa a tela. Pressione **I** para ver o tamanho do fluxo, o tamanho do drawable, o modo de cor de 10 bits, a rota, os quadros recebidos e apresentados por segundo e a vazão; uma sessão 1:1 mostra **5120 × 2880 → 5120 × 2880**. Se o Bonjour escolher outra interface, informe o endereço do Thunderbolt Bridge do host e a porta UDP que o host mostra. Uma imagem parada não envia quadros de vídeo.
 5. O iMac desenha o ponteiro localmente. Para usar o teclado e o mouse dele no host, ative **Allow paired device to control this desktop** nos Ajustes do host e **Acessibilidade** para o host em **Privacidade e Segurança** do macOS, reconecte o visualizador, pressione **C** e clique numa janela do host para dar o foco do teclado a ela. Vale o layout de teclado do host. **Control–Option–Esc** libera o controle; voltar o foco para outro app do iMac também solta as teclas seguradas. **Esc** desconecta.
 
@@ -83,7 +91,7 @@ Requisitos: macOS com Xcode (compilado aqui com Xcode 26.3, Swift 6.2), Python 3
 swift build -c release                        # bibliotecas e verificações de linha de comando
 Tools/package-mac.sh                          # app para Mac, assinatura ad hoc se SIGN_IDENTITY não estiver definido
 python3 Tools/package-legacy.py               # Legacy Display para Macs antigos
-Tools/stage-5k-host.sh 0.7.10 40 /tmp/staged  # o host 5K, arm64, na pasta indicada
+Tools/stage-5k-host.sh /tmp/dualscreen-stage   # host arm64 com a versão de Apps/Release.xcconfig, em uma nova pasta
 python3 Tools/package-ios.py                  # arquivo iOS, sem assinatura
 (cd Relay && npm ci && npm test)              # testes do relay
 DUALSCREEN_NATIVE_CAPTURE=1 DUALSCREEN_RETINA_BENCH=1 DUALSCREEN_CABLE_BENCH=1 DUALSCREEN_GIGABYTE=1 swift test -c release
@@ -92,7 +100,7 @@ python3 Tools/check-relay.py
 python3 Tools/check-video.py --with-files
 ```
 
-`Tools/stage-5k-host.sh` sem destino substitui `dist/next`, a pasta de onde um host em execução teria sido aberto. Sempre indique um destino enquanto houver um host rodando. O teste gera a própria imagem em movimento em 1080p.
+`Tools/stage-5k-host.sh` exige uma pasta de destino que ainda não exista. O teste gera a própria imagem em movimento em 1080p.
 
 Numa cópia limpa deste repositório (23 nov 2026, Xcode 26.3): `swift build -c release`, `Tools/stage-5k-host.sh`, `Tools/package-legacy.py` e `npm ci && npm test` do relay terminaram sem erros; `swift test -c release` rodou os testes de Wire, Transport, Files e Media com 0 falhas (3 testes opcionais ignorados, um deles o benchmark 5K nativo com ritmo). As verificações com chaves (captura nativa, benchmarks de cabo e de gigabyte), `Tools/package-mac.sh`, `Tools/package-ios.py` e os três scripts `Tools/check-*.py` não foram executados na cópia limpa.
 
@@ -105,7 +113,7 @@ O acesso remoto está no código e não foi testado para esta versão. Um mapeam
 ## Segurança
 
 - **Pareamento:** os dois dispositivos mostram um código de oito dígitos para comparar. As identidades ficam no Keychain. O tráfego de controle usa KCP cifrado sobre UDP.
-- **O fluxo de pixels 5K em enlace com fio não é cifrado.** Quando as duas pontas estão numa interface com fio (Thunderbolt Bridge), visualizador e host combinam enviar os pixels por TCP simples. Um segredo aleatório de 32 bytes, oferecido pela sessão pareada, é enviado primeiro e o host só adota a conexão que o apresentar, mas os quadros em si trafegam em claro: quem puder ler esse cabo ou essa interface vê a tela. Para desligar, execute `defaults write net.dualscreen.retina5k.host retina.plainTCP -bool NO` no host (ou `net.dualscreen.legacydisplay` no visualizador). As sessões passam a usar TLS e o teto do cabo cai de cerca de 14 para cerca de 9,6 Gbit/s. O fluxo simples só é oferecido em enlace com fio.
+- **O vídeo 5K usa TLS por padrão**, inclusive no Thunderbolt. Para transmitir os pixels sem criptografia, selecione **Criptografia do vídeo → Permitir sem TLS no Thunderbolt direto** nos dois Macs antes de conectar. A opção exige uma rota Thunderbolt direta verificada com endereços locais ao enlace (link-local). As demais rotas usam TLS. O menu do host mostra o transporte ativo.
 - **O controle a partir do visualizador vem desligado** e exige o ajuste do host e a Acessibilidade do macOS.
 - **As compilações têm assinatura ad hoc.** O macOS pede confirmação. Uma compilação reassinada ganha nova identidade no Keychain e nas permissões de privacidade, a menos que mantenha o requisito designado que `Tools/stage-5k-host.sh` define.
 - Nenhuma auditoria de segurança foi feita.

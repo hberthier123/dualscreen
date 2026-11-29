@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Network
 import Wire
@@ -70,9 +69,8 @@ public final class Discovery {
                 return
             }
             pending += 1
-            let token = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            var challenge = ReturnAddressChallenge()
             var finished = false
-            var replies = 0
             func finish(_ accepted: Bool) {
                 guard !finished else { return }
                 finished = true
@@ -87,25 +85,14 @@ public final class Discovery {
             func read() {
                 connection.receiveMessage { data, _, _, error in
                     guard !finished else { return }
-                    guard error == nil, let data, data.count <= 128 else {
-                        finish(false)
-                        return
+                    guard error == nil, let data else { finish(false); return }
+                    switch challenge.evaluate(data) {
+                    case .admit: finish(true)
+                    case .reject: finish(false)
+                    case .reply(let response):
+                        connection.send(content: response, completion: .idempotent)
+                        read()
                     }
-                    if data == Data([6]) + token {
-                        finish(true)
-                        return
-                    }
-                    guard replies < 4, data.first == 4,
-                        case .joinNonce(let challenge)? = (try? MessageEnvelope(decoding: Data(data.dropFirst())))?
-                            .message, challenge.count == 32
-                    else {
-                        finish(false)
-                        return
-                    }
-                    replies += 1
-                    // A single reply is smaller than the initiating datagram.
-                    connection.send(content: Data([5]) + token, completion: .idempotent)
-                    read()
                 }
             }
             connection.stateUpdateHandler = { state in
@@ -116,7 +103,7 @@ public final class Discovery {
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 2) { finish(false) }
+            queue.asyncAfter(deadline: challenge.deadline) { finish(false) }
         }
         listener.stateUpdateHandler = { [weak listener] state in
             if case .ready = state, let port = listener?.port { ready(port.rawValue) }

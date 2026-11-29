@@ -31,7 +31,7 @@ Layouts: o `2` divide cada diferença de 10 bits em um múltiplo de 4 e um resto
 
 ## Canal
 
-Controle e pareamento usam KCP sobre UDP. Os pixels usam uma conexão TCP separada: TLS com uma chave pré-compartilhada da sessão pareada, ou TCP simples quando as duas pontas estão num enlace com fio (veja [Segurança](../README.pt-BR.md#segurança)). O host faz a oferta da conexão; o visualizador conecta e apresenta um segredo.
+Controle e pareamento usam KCP sobre UDP. O fluxo de pixels 5K usa TLS sobre TCP com uma chave pré-compartilhada da sessão pareada. Os dois Macs podem optar por TCP simples em uma rota Thunderbolt direta verificada com endereços locais ao enlace (link-local). O host oferece a conexão e o visualizador a autentica. [Criptografia do vídeo](../README.pt-BR.md#segurança)
 
 ## Visualizador: do socket ao vidro
 
@@ -45,7 +45,7 @@ Defina com `defaults write <domínio> <chave> ...`. Domínio do host: `net.duals
 
 | Chave | Lado | Padrão | Efeito |
 |---|---|---|---|
-| `retina.plainTCP` | ambos | ligado | TCP simples em enlace com fio; `NO` força TLS. |
+| `retina.allowDirectThunderbolt` | ambos | desligado | Permite vídeo sem criptografia numa conexão Thunderbolt direta verificada quando a opção está ativa nos dois Macs. |
 | `retina.gpuEncodeMode` | host | `adaptive` | `adaptive` (CPU para quadros leves/ao acordar, GPU Metal para vídeo/pesado), `always` ou `off`. |
 | `retina.qualityMode` | host | `lossless444` | `lossless444`, `smart422`, `smart420`, `smart420LowBandwidth`, `chroma422` ou `chroma420`. |
 | `retina.photoFilter` | ambos | ligado | O codec de foto. |

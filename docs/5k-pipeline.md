@@ -31,7 +31,7 @@ Layouts: `2` splits each 10-bit difference into a multiple of 4 and a remainder,
 
 ## Channel
 
-Control and pairing use KCP over UDP. Pixels use a separate TCP connection, TLS with a pre-shared key from the paired session, or plain TCP when both ends are on a wired link (see [Security](../README.md#security)). The host starts the connection offer; the viewer connects and presents a secret.
+Control and pairing use KCP over UDP. The 5K pixel stream uses TLS over TCP with a pre-shared key from the paired session. Both Macs can opt in to plain TCP on a verified direct Thunderbolt route with link-local addresses. The host offers the connection and the viewer authenticates it. [Video encryption](../README.md#security)
 
 ## Viewer: from socket to glass
 
@@ -45,7 +45,7 @@ Set with `defaults write <domain> <key> ...`. Host domain `net.dualscreen.retina
 
 | Key | Side | Default | Effect |
 |---|---|---|---|
-| `retina.plainTCP` | both | on | Plain TCP on a wired link; `NO` forces TLS. |
+| `retina.allowDirectThunderbolt` | both | off | Allow unencrypted video on a verified direct Thunderbolt connection if both Macs opt in. |
 | `retina.gpuEncodeMode` | host | `adaptive` | `adaptive` (CPU for light/cold-wake, Metal GPU for video/heavy), `always`, or `off`. |
 | `retina.qualityMode` | host | `lossless444` | `lossless444`, `smart422`, `smart420`, `smart420LowBandwidth`, `chroma422`, or `chroma420`. |
 | `retina.photoFilter` | both | on | The photo codec. |

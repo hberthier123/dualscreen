@@ -7,6 +7,7 @@ public enum WireFailure: Error, Equatable {
 /// V1 encodes integers as canonical unsigned LEB128. Strings are UTF-8 byte counted.
 /// Binary64 is little endian. Unknown versions and trailing bytes fail closed.
 public struct MessageEnvelope: Equatable, Sendable {
+
     public static let version: UInt64 = 1
     public static let maximumBytes = 8 * 1024 * 1024
     public let sequence: UInt64

@@ -91,6 +91,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		BFD2E10A1000000000000003 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Apps/Release.xcconfig; sourceTree = SOURCE_ROOT; };
 		BFD2E10A1000000000000002 /* DualScreen.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = DualScreen.icns; sourceTree = "<group>"; };
 		05F5D13CD3EC2B38F532AA45 /* Studio.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Studio.swift; sourceTree = "<group>"; };
 		077976C0123DA85242B7F308 /* DualScreen.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DualScreen.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -224,6 +225,7 @@
 		D68F2148BBB9270281400DB2 = {
 			isa = PBXGroup;
 			children = (
+				BFD2E10A1000000000000003 /* Release.xcconfig */,
 				D9A265FC2DF2F512881D254E /* Products */,
 				85B59BCF121AC17AE9C7D00D /* Frameworks */,
 				1416D93F60B246D7BD22914B /* App */,
@@ -490,12 +492,10 @@
 				CODE_SIGN_ENTITLEMENTS = "$(DS_CAMERA_ENTITLEMENTS)";
 				PROVISIONING_PROFILE_SPECIFIER = "$(DS_CAMERA_PROFILE_NAME)";
 				CODE_SIGN_IDENTITY = "-";
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				INFOPLIST_FILE = Apps/Extensions/DualScreenCamera/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.camera;
 				PRODUCT_NAME = net.dualscreen.studio.camera;
 				SDKROOT = macosx;
@@ -515,14 +515,12 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Apps/Mac-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -532,6 +530,7 @@
 		};
 		6C1B9D30F7A3F74D4B1FCF70 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = BFD2E10A1000000000000003 /* Release.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -593,6 +592,7 @@
 		};
 		86C3C0D0EB4E674E9C286151 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = BFD2E10A1000000000000003 /* Release.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -651,12 +651,10 @@
 				CODE_SIGN_ENTITLEMENTS = "$(DS_FILES_ENTITLEMENTS)";
 				PROVISIONING_PROFILE_SPECIFIER = "$(DS_FILES_PROFILE_NAME)";
 				CODE_SIGN_IDENTITY = "-";
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				INFOPLIST_FILE = Apps/Extensions/DualScreenFiles/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.files;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
@@ -675,14 +673,12 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Apps/Mac-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -697,14 +693,12 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Apps/Mobile-Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -720,12 +714,10 @@
 				CODE_SIGN_ENTITLEMENTS = "$(DS_CAMERA_ENTITLEMENTS)";
 				PROVISIONING_PROFILE_SPECIFIER = "$(DS_CAMERA_PROFILE_NAME)";
 				CODE_SIGN_IDENTITY = "-";
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				INFOPLIST_FILE = Apps/Extensions/DualScreenCamera/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.camera;
 				PRODUCT_NAME = net.dualscreen.studio.camera;
 				SDKROOT = macosx;
@@ -740,12 +732,10 @@
 				CODE_SIGN_ENTITLEMENTS = "$(DS_FILES_ENTITLEMENTS)";
 				PROVISIONING_PROFILE_SPECIFIER = "$(DS_FILES_PROFILE_NAME)";
 				CODE_SIGN_IDENTITY = "-";
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				INFOPLIST_FILE = Apps/Extensions/DualScreenFiles/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio.files;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
@@ -760,14 +750,12 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				EXTRACT_APP_INTENTS_METADATA = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Apps/Mobile-Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = net.dualscreen.studio;
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = NO;

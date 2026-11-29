@@ -13,20 +13,52 @@ import Wire
         private var pendingRelease = false
         private var retry: Timer?
 
-        static var allowed: Bool {
-            guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-                let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-            else { return false }
+        static var allowed: Bool { AXIsProcessTrusted() && !IsSecureEventInputEnabled() && sessionAllows }
+        /// Unlocked and on the console. A round trip to the window server that builds a dictionary: 95 µs with the
+        /// main thread blocked (24 µs of it CPU here, the rest the window server's), measured on the M4 Pro.
+        private static var sessionAllows: Bool {
+            guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
             return session["CGSSessionScreenIsLocked"] as? Bool != true
                 && session[kCGSessionOnConsoleKey as String] as? Bool == true
         }
+        /// Pointer motion and scrolling arrive by the hundred a second from a fast mouse on the viewer: for those the
+        /// session's answer and the display's bounds (11 µs, another round trip) are asked at most this often. A key
+        /// or a button always asks afresh, so nothing is typed or clicked on a locked screen.
+        private static let askAgain = 0.25
+        private var sessionOK = false, sessionAt = -Double.infinity
+        private var bounds = CGRect.zero, boundsOf: CGDirectDisplayID = 0, boundsAt = -Double.infinity
+        private func allowed(fresh: Bool, now: Double) -> Bool {
+            guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return false }
+            if fresh || now - sessionAt >= Self.askAgain || now < sessionAt {
+                sessionOK = Self.sessionAllows
+                sessionAt = now
+            }
+            return sessionOK
+        }
         func post(_ message: Message, display: CGDirectDisplayID, canvas: CGSize?) {
-            guard Self.allowed else {
+            let motion: Bool
+            switch message {
+            case .pointerEvents(let action, _, _, _, _, _): motion = action == 0 || action == 3 || action == 4
+            case .penEvents(_, _, _, _, _, let action): motion = action != 1 && action != 2
+            case .keyboardMouseInput: motion = false
+            default:
+                // Not input (every message of the link comes through here). It is still the moment to let go of
+                // what is held once posting is no longer allowed; with nothing held there is nothing to do and
+                // nothing to ask the window server.
+                guard pendingRelease || !held.isEmpty || !buttons.isEmpty else { return }
+                motion = false
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard allowed(fresh: !motion, now: now) else {
                 release()
                 return
             }
             if pendingRelease { release() }
-            let bounds = CGDisplayBounds(display)
+            if !motion || display != boundsOf || now - boundsAt >= Self.askAgain || now < boundsAt {
+                bounds = CGDisplayBounds(display)
+                boundsOf = display
+                boundsAt = now
+            }
             func point(_ x: Double, _ y: Double) -> CGPoint? {
                 PictureGeometry.desktop(normalized: CGPoint(x: x, y: y), desktop: bounds, canvas: canvas ?? bounds.size)
             }

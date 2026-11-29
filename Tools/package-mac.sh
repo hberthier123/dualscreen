@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+. ./Apps/Release.xcconfig
 mkdir -p dist .build
 stage=$(mktemp -d .build/delivery.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
@@ -103,13 +104,14 @@ if [ "$identity" = "-" ]; then
     done
     # Team-provisioned Finder and camera extensions belong to the normal distribution.
     ditto "$stage/DualScreen.app/Contents/MacOS/DualScreen" "$contents/MacOS/$retina_name"
-    plutil -replace CFBundleShortVersionString -string "0.3.0" "$contents/Info.plist"
-    plutil -replace CFBundleVersion -string "3" "$contents/Info.plist"
+    plutil -replace CFBundleShortVersionString -string "${RETINA_VERSION:-$DS_5K_VERSION}" "$contents/Info.plist"
+    plutil -replace CFBundleVersion -string "${RETINA_BUILD:-$DS_5K_BUILD}" "$contents/Info.plist"
     plutil -replace CFBundleName -string "$retina_name" "$contents/Info.plist"
-    plutil -insert CFBundleDisplayName -string "$retina_name" "$contents/Info.plist"
+    plutil -replace CFBundleDisplayName -string "$retina_name" "$contents/Info.plist"
     plutil -replace CFBundleExecutable -string "$retina_name" "$contents/Info.plist"
     plutil -replace CFBundleIdentifier -string "$retina_id" "$contents/Info.plist"
-    codesign --force --sign - --identifier "$retina_id" --options runtime \
+    plutil -replace LSUIElement -bool YES "$contents/Info.plist"
+    codesign --force --sign - -r="designated => identifier \"$retina_id\"" --identifier "$retina_id" --options runtime \
         --entitlements Apps/Signing/LocalHost.entitlements "$retina_app"
     codesign --verify --deep --strict "$retina_app"
     ditto -c -k --keepParent "$retina_app" "$stage/DualScreen-5K-Host.zip"

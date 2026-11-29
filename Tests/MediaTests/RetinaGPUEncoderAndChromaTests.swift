@@ -347,12 +347,13 @@
                 let low = try XCTUnwrap(encoder.encode(pixel, time: 0))
                 XCTAssertEqual(encoder.lastChromaStrips, F.count)
                 XCTAssertTrue(matches(try decoder.decode(low), repeatedStrip: expected))
-                XCTAssertNil(try encoder.encode(pixel, time: 1))
+                // Within `restSeconds`: later, a frame would bring the picture back by itself (RetinaVideoRuleTests).
+                XCTAssertNil(try encoder.encode(pixel, time: 0.1))
 
                 encoder.setQualityMode(restoreMode)
-                let restored = try XCTUnwrap(encoder.encode(pixel, time: 2))
+                let restored = try XCTUnwrap(encoder.encode(pixel, time: 0.15))
                 XCTAssertTrue(matches(try decoder.decode(restored), repeatedStrip: original))
-                XCTAssertNil(try encoder.encode(pixel, time: 3))
+                XCTAssertNil(try encoder.encode(pixel, time: 0.2))
             }
         }
 
@@ -419,6 +420,88 @@
                     let source = CVPixelBufferGetBaseAddress(pixel)! + row * CVPixelBufferGetBytesPerRow(pixel)
                     let result = CVPixelBufferGetBaseAddress(decoded)! + row * CVPixelBufferGetBytesPerRow(decoded)
                     XCTAssertEqual(memcmp(source, result, F.pitch), 0, "Source pixels differ on row \(row) of frame \(index)")
+                }
+            }
+        }
+
+        func testFullStripTextShortcutKeepsBothNeighborsTileStatistics() throws {
+            let encoder = try XCTUnwrap(RetinaGPUEncoder())
+            let pixel = try F.buffer(depth8: true)
+            let frameBytes = F.height * F.pitch
+            let previous = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 16384)
+            let next = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 16384)
+            defer { previous.deallocate(); next.deallocate() }
+
+            // Each center changes 36 tiles; both neighbors change 35. Two-pixel strokes live
+            // entirely in the center, at its top and bottom. One halo falls in a neighbor's
+            // dirty tile and the other in a clean tile. The second triplet reverses the sides.
+            let centers = [10, 25]
+            let tile = 128
+            fillPixelBuffer(pixel) { words in
+                for x in 0..<F.width {
+                    // One flat pair per 16 pixels lets the test count all required dirty samples.
+                    let sample = (x & 15) == 1 ? x - 1 : x
+                    let ramp = abs((sample & 127) - 64)
+                    words[x] = packRGB(64, 64 + ramp, 160 - ramp, depth8: true)
+                }
+                for y in 1..<F.height { memcpy(words + y * F.width, words, F.pitch) }
+                for center in centers {
+                    for (row, column) in [(2, center == centers[0] ? 34 : 39),
+                                          (F.rows - 2, center == centers[0] ? 39 : 34)] {
+                        let start = (center * F.rows + row) * F.width + column * tile
+                        for x in 0..<tile where (x & 7) < 2 {
+                            words[start + x] = packRGB(255, 245, 250, depth8: true)
+                        }
+                    }
+                }
+                memcpy(previous, words, frameBytes)
+                for center in centers {
+                    for strip in (center - 1)...(center + 1) {
+                        let width = (strip == center ? 36 : 35) * tile
+                        for y in (strip * F.rows)..<((strip + 1) * F.rows) {
+                            for x in 0..<width {
+                                let i = y * F.width + x
+                                if ((words[i] >> 16) & 255) == 64 { words[i] += 8 << 16 }
+                            }
+                        }
+                    }
+                }
+            }
+            let result = try XCTUnwrap(encoder.runFrame(
+                pixel: pixel, diffSrc: previous, prevRef: previous, nextRef: next, rawPrev: nil,
+                cache: nil, hasPrev: true, depth8: true, motionCopies: true, photoEnabled: true,
+                photoRank: false, chromaEnabled: true, predict420: true, chromaTiles: true,
+                qualityMode: .smart420, lastMask: 0, forcedChangedMask: 0, prevChromaMask: 0,
+                eligibleStashMask: 0, frameNumber: 7, recentScrolls: [],
+                skipMotion: [Bool](repeating: true, count: F.count), wireOutBuffer: nil
+            ))
+            CVPixelBufferLockBaseAddress(pixel, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+            let source = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixel))
+            for center in centers {
+                let outside = center == centers[0] ? center + 1 : center - 1
+                for strip in (center - 1)...(center + 1) {
+                    XCTAssertEqual(result.plans[strip].dirtyCount, strip == center ? 36 : 35)
+                    XCTAssertEqual(result.stripInfo[strip].hasNarrowStrokes, 1)
+                    if strip != center {
+                        // Each dirty 128-pixel tile contains eight flat pairs on every sampled row.
+                        XCTAssertEqual(result.stripInfo[strip].dirtyFlatCount, UInt32(35 * 8 * (F.rows / 2)))
+                    }
+                    if strip == outside {
+                        XCTAssertEqual(result.stripInfo[strip].dirtyHasNarrowStrokes, 0)
+                    } else if strip != center {
+                        XCTAssertGreaterThan(result.stripInfo[strip].dirtyHasNarrowStrokes, 0)
+                    }
+                    XCTAssertGreaterThan(result.compactSizes[strip], 0)
+                    let offset = strip * F.stripBytes
+                    let tag = result.compactOut.load(fromByteOffset: offset, as: UInt8.self)
+                    XCTAssertEqual(tag, strip == outside ? 9 : 8)
+                    if strip == outside {
+                        XCTAssertEqual(result.plans[strip].route, 9, "The 35-tile update must remain masked")
+                    } else {
+                        XCTAssertEqual(memcmp(next + offset, source + offset, F.stripBytes), 0,
+                                       "The text-protected strip must retain every source pixel")
+                    }
                 }
             }
         }
@@ -515,6 +598,8 @@
                     let fastDec = RetinaFastDecoder(depth8: depth8)
                     let gpuDec = try XCTUnwrap(RetinaGPUDecoder(device: device, queue: queue, cacheSlots: 32, depth8: depth8))
 
+                    // Both kernel availability paths must retain clean tiles from the last frame.
+                    gpuDec.useChromaKernels = !depth8
                     func drawFrame(phase: Int, subtitleInStrip16: Bool) {
                         fillPixelBuffer(pb) { p in
                             let bg = packRGB(22, 24, 30, depth8: depth8)
@@ -798,13 +883,20 @@
             }
             let ticketBox = AsyncStream<RetinaTicket>.makeStream()
             let connectedBox = AsyncStream<Void>.makeStream()
+            let received = AsyncStream<UInt64>.makeStream()
+            func fail(_ error: Error) {
+                XCTFail(error.localizedDescription)
+                ticketBox.continuation.finish()
+                connectedBox.continuation.finish()
+                received.continuation.finish()
+            }
             let host = try RetinaVideoHost(
-                motionCopies: true, stripCache: true, depth8: false, plain: true,
+                motionCopies: true, stripCache: true, depth8: false, plainRoute: .loopback,
                 photo: true, photoRank: true, chroma: true, predict420: true, chromaTiles: true,
                 qualityMode: .smart420,
                 connected: { connectedBox.continuation.yield(()) },
                 offer: { ticketBox.continuation.yield($0) },
-                failure: { _ in }
+                failure: fail
             )
             defer { host.stop() }
             var tIter = ticketBox.stream.makeAsyncIterator()
@@ -812,16 +904,29 @@
             let ticket = try XCTUnwrap(rawTicket)
             XCTAssertTrue(ticket.plain)
 
-            let received = AsyncStream<UInt64>.makeStream()
+            let capture = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 64)
+            defer { capture.deallocate() }
             let viewer = RetinaVideoViewer(
-                host: .ipv4(.loopback), ticket: ticket, gpu: (device, queue), stripCache: true,
+                host: .ipv4(.loopback), ticket: ticket, plainRoute: .loopback, gpu: (device, queue), stripCache: true,
                 presentGPU: { frame, _, _ in
                     let n = frame.timing?.number ?? .max
+                    do {
+                        try self.readGPUFrame(frame, into: capture, device: device, queue: queue)
+                        CVPixelBufferLockBaseAddress(pb, .readOnly)
+                        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                        for (x, y) in [(78, 110), (1600, 750), (3200, 1400), (4050, 2130)] {
+                            let actual = capture.load(fromByteOffset: y * F.pitch + x * 4, as: UInt32.self)
+                            let source = CVPixelBufferGetBaseAddress(pb)!.load(fromByteOffset: y * CVPixelBufferGetBytesPerRow(pb) + x * 4, as: UInt32.self)
+                            for shift in [0, 10, 20] {
+                                XCTAssertLessThanOrEqual(abs(Int((actual >> shift) & 1023) - Int((source >> shift) & 1023)), 32)
+                            }
+                        }
+                    } catch { fail(error) }
                     frame.releasePin()
                     received.continuation.yield(n)
                 },
-                present: { _, _, _ in },
-                failure: { _ in }
+                present: { _, _, _ in XCTFail("Expected a GPU frame") },
+                failure: fail
             )
             defer { viewer.stop() }
 
@@ -863,6 +968,51 @@
             let rawN2 = await rIter.next()
             let n2 = try XCTUnwrap(rawN2)
             XCTAssertEqual(n2, 2)
+        }
+
+        /// The first two rows use a raw bitshuffled piece. Other rows mix a raw plane and sparse
+        /// groups on either side of a 128-pixel boundary (and at the right edge of a block).
+        func testGroupedPhotoPlanesAcrossLayoutsAndKernelPaths() throws {
+            func word(_ value: UInt32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+            func record(_ layout: UInt8, seed: UInt8) -> Data {
+                var raw = Data(repeating: 0, count: RetinaPhoto.chunkBytes)
+                for offset in [0, 15, 16, 31, 32, 255, 8191, raw.count - 1] { raw[offset] = seed }
+                var block = word(0x8001) + word(1) // Plane 0 is raw, plane 15 is sparse.
+                block += raw.prefix(256)
+                block += word(0x8000_0007)
+                for _ in 0..<4 { block += Data([0x81, seed, seed ^ 0x55]) }
+                var piece = Data()
+                for _ in 0..<RetinaPhoto.blocksPerPiece { piece += block }
+                var strip = Data([8, layout, 2, UInt8(RetinaPhoto.count)])
+                strip += word(UInt32(raw.count))
+                for _ in 1..<RetinaPhoto.count { strip += word(UInt32(piece.count)) }
+                // The ranked 10-bit palette includes codes 0, 4, ..., 1020 in each channel.
+                if layout & 15 == 3 { strip += Data(repeating: 0x11, count: RetinaPhoto.tableBytes) }
+                strip += raw
+                for _ in 1..<RetinaPhoto.count { strip += piece }
+                return strip
+            }
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice()), queue = try XCTUnwrap(device.makeCommandQueue())
+            let frameBytes = F.pitch * F.height
+            let gpuBytes = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 4096)
+            let cpuBytes = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 4096)
+            defer { gpuBytes.deallocate(); cpuBytes.deallocate() }
+            for depth8 in [true, false] {
+                let layouts: [UInt8] = depth8 ? [0x31] : [0, 0x32, 0x33]
+                let gpu = try XCTUnwrap(RetinaGPUDecoder(device: device, queue: queue, depth8: depth8))
+                let cpu = RetinaDecoder(depth8: depth8)
+                // All 45 strips use the one-pass photo kernel; the following 3 use rows + columns.
+                for (sequence, mask) in [F.fullMask, UInt64(7)].enumerated() {
+                    let records = layouts.map { record($0, seed: sequence == 0 ? 0x43 : 0x91) }
+                    let strips = (0..<mask.nonzeroBitCount).map { records[$0 % records.count] }
+                    let frame = try F(number: UInt64(sequence), mask: mask, strips: strips)
+                    let decoded = try gpu.decode(frame)
+                    defer { decoded.releasePin() }
+                    try readGPUFrame(decoded, into: gpuBytes, device: device, queue: queue)
+                    copyPixelBuffer(try cpu.decode(frame), into: cpuBytes)
+                    XCTAssertEqual(memcmp(gpuBytes, cpuBytes, frameBytes), 0, "depth8=\(depth8) frame=\(sequence)")
+                }
+            }
         }
 
         /// Verifies GPU/CPU parity on 4x4 smooth chroma merge (including vertical chroma variation), dark continuous-tone
@@ -1147,12 +1297,12 @@
                 }
                 drawWindowedVideo(phase: 1)
                 let f5 = try XCTUnwrap(enc.encode(pb, time: 0.564))
-                XCTAssertFalse(enc.lastEncodedOnGPU, "First video frame runs on CPU and triggers promotion")
+                XCTAssertTrue(enc.lastEncodedOnGPU, "First heavy non-scroll video burst promotes same-frame to GPU without 40 ms CPU stall")
                 try verifyAllDecoders(f5, label: "f5-video-promote")
 
                 drawWindowedVideo(phase: 2)
                 let f6 = try XCTUnwrap(enc.encode(pb, time: 0.580))
-                XCTAssertTrue(enc.lastEncodedOnGPU, "Second video frame must run on GPU after promotion")
+                XCTAssertTrue(enc.lastEncodedOnGPU, "Second video frame must stay on GPU after same-frame promotion")
                 XCTAssertGreaterThanOrEqual(enc.lastChromaStrips, 15, "Promoted GPU frame must emit Tile-Masked Tag 9")
                 try verifyAllDecoders(f6, label: "f6-gpu-video")
 
@@ -1178,6 +1328,279 @@
                 let fFinal = try XCTUnwrap(enc.encode(pb, time: t))
                 try verifyAllDecoders(fFinal, label: "f-lossless-upgrade", mustMatchSource: true)
             }
+        }
+
+        func testGPUEncodePolicyContentionBackoffAndRecovery() {
+            var policy = RetinaGPUEncodePolicy()
+            XCTAssertTrue(policy.useGPU())
+            XCTAssertFalse(policy.isContended(vsCPU: 4.0))
+
+            // Active healthy frames (~3.5 ms) are never contended.
+            var t = 1.0
+            for _ in 0..<5 {
+                policy.record(ms: 3.5, failed: false, now: t)
+                t += 0.016
+            }
+            XCTAssertTrue(policy.usingGPU)
+            XCTAssertFalse(policy.isContended(vsCPU: 4.0))
+
+            // Elevated GPU contention (~8.0 ms vs 4.5 ms CPU) triggers soft contention hint before hard fallback.
+            for _ in 0..<12 {
+                policy.record(ms: 8.5, failed: false, now: t)
+                t += 0.016
+            }
+            XCTAssertTrue(policy.usingGPU)
+            XCTAssertTrue(policy.isContended(vsCPU: 4.5, now: t))
+            XCTAssertFalse(policy.isContended(vsCPU: 7.0, now: t))
+            // Soft contention auto-expires after 750 ms of GPU inactivity so GPU can never freeze permanently.
+            XCTAssertFalse(policy.isContended(vsCPU: 4.5, now: t + 0.80))
+
+            // High gpuMs (> 9.5 ms) also triggers soft contention immediately, and auto-expires after > 750 ms.
+            for _ in 0..<12 {
+                policy.record(ms: 10.5, failed: false, now: t)
+                t += 0.016
+            }
+            XCTAssertTrue(policy.isContended(vsCPU: 9.0, now: t))
+            XCTAssertFalse(policy.isContended(vsCPU: 9.0, now: t + 0.80))
+
+            // 5 consecutive active frames > 14 ms trigger hard CPU fallback.
+            for _ in 0..<5 {
+                policy.record(ms: 15.5, failed: false, now: t)
+                t += 0.016
+            }
+            XCTAssertFalse(policy.usingGPU)
+
+            // Backoff skips 59 frames, then probes with 2 consecutive frames (wake + warm measure <= 9 ms).
+            for _ in 0..<59 { XCTAssertFalse(policy.useGPU()) }
+            XCTAssertTrue(policy.useGPU())
+            policy.record(ms: 25.0, failed: false, now: t + 1.0) // idle wake: ignored, not penalized
+            XCTAssertTrue(policy.useGPU())
+            policy.record(ms: 4.0, failed: false, now: t + 1.016) // warm probe <= 9 ms -> recovers!
+            XCTAssertTrue(policy.usingGPU)
+        }
+
+        /// Verifies native Metal 4 (`MTL4CommandQueue` + concurrent waves + explicit residency) matches Metal 3
+        /// bit-for-bit across lossless photo/rank, Smart 4:2:0 Low-BW, tile-masked chroma, scroll motion, strip cache,
+        /// `syncRawPrev` unified blit, and direct DR20 wire packing.
+        func testMetal4BitExactWithMetal3AcrossAllModes() throws {
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            guard #available(macOS 26.0, *), device.supportsFamily(.metal4) else {
+                throw XCTSkip("Requires macOS 26+ and a Metal 4 GPU")
+            }
+            let m4 = try XCTUnwrap(RetinaGPUEncoder(preferMetal4: true))
+            let m3 = try XCTUnwrap(RetinaGPUEncoder(preferMetal4: false))
+            XCTAssertTrue(m4.usesMetal4, "Expected native Metal 4 backend")
+            XCTAssertFalse(m3.usesMetal4, "Expected Metal 3 fallback backend")
+
+            let frameBytes = F.stripBytes * F.count
+            func allocAligned() -> UnsafeMutableRawPointer {
+                var p: UnsafeMutableRawPointer?
+                XCTAssertEqual(posix_memalign(&p, 16384, frameBytes), 0)
+                return p!
+            }
+            let prev4 = allocAligned(), next4 = allocAligned(), raw4 = allocAligned()
+            let prev3 = allocAligned(), next3 = allocAligned(), raw3 = allocAligned()
+            defer {
+                free(prev4); free(next4); free(raw4)
+                free(prev3); free(next3); free(raw3)
+            }
+            let wire4 = try XCTUnwrap(device.makeBuffer(length: 16 << 20, options: .storageModeShared))
+            let wire3 = try XCTUnwrap(device.makeBuffer(length: 16 << 20, options: .storageModeShared))
+
+            func assertIdentical(
+                pixel: CVPixelBuffer, hasPrev: Bool, depth8: Bool, photoRank: Bool,
+                chroma: Bool, mode: RetinaQualityMode, syncRawPrev: Bool,
+                cache4: HostStripCache?, cache3: HostStripCache?, label: String
+            ) throws {
+                let skip = [Bool](repeating: false, count: F.count)
+                let r4 = try XCTUnwrap(m4.runFrame(
+                    pixel: pixel, diffSrc: prev4, prevRef: prev4, nextRef: next4, rawPrev: raw4,
+                    cache: cache4, hasPrev: hasPrev, depth8: depth8, motionCopies: true,
+                    photoEnabled: true, photoRank: photoRank, chromaEnabled: chroma,
+                    predict420: true, chromaTiles: true, qualityMode: mode,
+                    lastMask: hasPrev ? F.fullMask : 0, forcedChangedMask: 0,
+                    prevChromaMask: 0, eligibleStashMask: 0, frameNumber: 42,
+                    recentScrolls: [], skipMotion: skip, wireOutBuffer: wire4, syncRawPrev: syncRawPrev
+                ), "\(label): M4 runFrame returned nil")
+                let r3 = try XCTUnwrap(m3.runFrame(
+                    pixel: pixel, diffSrc: prev3, prevRef: prev3, nextRef: next3, rawPrev: raw3,
+                    cache: cache3, hasPrev: hasPrev, depth8: depth8, motionCopies: true,
+                    photoEnabled: true, photoRank: photoRank, chromaEnabled: chroma,
+                    predict420: true, chromaTiles: true, qualityMode: mode,
+                    lastMask: hasPrev ? F.fullMask : 0, forcedChangedMask: 0,
+                    prevChromaMask: 0, eligibleStashMask: 0, frameNumber: 42,
+                    recentScrolls: [], skipMotion: skip, wireOutBuffer: wire3, syncRawPrev: syncRawPrev
+                ), "\(label): M3 runFrame returned nil")
+
+                XCTAssertEqual(r4.wirePacked, r3.wirePacked, "\(label): wirePacked mismatch")
+                XCTAssertEqual(r4.wireTotalBytes, r3.wireTotalBytes, "\(label): wireTotalBytes mismatch")
+                XCTAssertEqual(r4.hint.hintX, r3.hint.hintX, "\(label): hintX mismatch")
+                XCTAssertEqual(r4.hint.hintY, r3.hint.hintY, "\(label): hintY mismatch")
+                for s in 0..<F.count {
+                    XCTAssertEqual(r4.stripInfo[s].changed, r3.stripInfo[s].changed, "\(label) s=\(s) changed")
+                    XCTAssertEqual(r4.stripInfo[s].fpLo, r3.stripInfo[s].fpLo, "\(label) s=\(s) fpLo")
+                    XCTAssertEqual(r4.stripInfo[s].fpHi, r3.stripInfo[s].fpHi, "\(label) s=\(s) fpHi")
+                    XCTAssertEqual(r4.reuseSlots[s], r3.reuseSlots[s], "\(label) s=\(s) reuseSlot")
+                    XCTAssertEqual(r4.plans[s].route, r3.plans[s].route, "\(label) s=\(s) route")
+                    XCTAssertEqual(r4.plans[s].dx, r3.plans[s].dx, "\(label) s=\(s) dx")
+                    XCTAssertEqual(r4.plans[s].dy, r3.plans[s].dy, "\(label) s=\(s) dy")
+                    XCTAssertEqual(r4.plans[s].dirtyLo, r3.plans[s].dirtyLo, "\(label) s=\(s) dirtyLo")
+                    XCTAssertEqual(r4.plans[s].dirtyHi, r3.plans[s].dirtyHi, "\(label) s=\(s) dirtyHi")
+                    XCTAssertEqual(r4.compactSizes[s], r3.compactSizes[s], "\(label) s=\(s) compactSize")
+                    let sz = Int(r4.compactSizes[s])
+                    if sz > 0 {
+                        XCTAssertEqual(memcmp(r4.compactOut + s * F.stripBytes, r3.compactOut + s * F.stripBytes, sz), 0,
+                                       "\(label) s=\(s) compactOut bytes differ")
+                    }
+                }
+                if r4.wirePacked && r4.wireTotalBytes > 0 {
+                    XCTAssertEqual(memcmp(wire4.contents(), wire3.contents(), r4.wireTotalBytes), 0,
+                                   "\(label): packed DR20 wire bytes differ")
+                }
+                XCTAssertEqual(memcmp(next4, next3, frameBytes), 0, "\(label): nextRef differs")
+                XCTAssertEqual(memcmp(raw4, raw3, frameBytes), 0, "\(label): rawPrev differs")
+            }
+
+            // Test both RGB10 (rank + photo + chroma) and RGB8 (Smart 4:2:0 Low-BW + tile-masked chroma + motion + syncRawPrev).
+            for depth8 in [false, true] {
+                let pb = try F.buffer(depth8: depth8)
+                // Frame A: mixed desktop strips (0..14) + smooth video strips (15..44)
+                fillPixelBuffer(pb) { p in
+                    for y in 0..<F.height {
+                        let s = y / F.rows
+                        for x in 0..<F.width {
+                            if s < 15 {
+                                let stroke = (x % 23 == 0 && (y % 16) < 10)
+                                p[y * F.width + x] = stroke ? packRGB(20, 20, 20, depth8: depth8) : packRGB(245, 245, 248, depth8: depth8)
+                            } else {
+                                let r = Int(128.0 + 100.0 * sin(Double(x) * 0.011 + Double(y) * 0.008))
+                                let g = Int(128.0 + 100.0 * cos(Double(x) * 0.009 - Double(y) * 0.013))
+                                let b = Int(128.0 + 100.0 * sin(Double(x + y) * 0.007))
+                                p[y * F.width + x] = packRGB(r, g, b, depth8: depth8)
+                            }
+                        }
+                    }
+                }
+                let cache4 = try XCTUnwrap(HostStripCache(slots: 16)), cache3 = try XCTUnwrap(HostStripCache(slots: 16))
+                memset(prev4, 0, frameBytes); memset(next4, 0, frameBytes); memset(raw4, 0, frameBytes)
+                memset(prev3, 0, frameBytes); memset(next3, 0, frameBytes); memset(raw3, 0, frameBytes)
+
+                // 1) Initial full-frame encode with mixed text/photo + Smart 4:2:0 Low-BW (exercises Wave A + Wave B + rankHist + ycocgPrep + chroma + photo + compact + packWire!)
+                try assertIdentical(pixel: pb, hasPrev: false, depth8: depth8, photoRank: !depth8,
+                                    chroma: true, mode: .smart420LowBandwidth, syncRawPrev: false,
+                                    cache4: cache4, cache3: cache3, label: "d8=\(depth8)-mixed-f0")
+
+                // Commit strip 2 into both caches and promote next -> prev
+                let fp2 = RetinaStripCache.fingerprint(UnsafeRawPointer(next4 + 2 * F.stripBytes), pitch: F.pitch)
+                cache4.commit(slot: 0, from: next4 + 2 * F.stripBytes, fingerprint: fp2, originStrip: 2)
+                cache3.commit(slot: 0, from: next3 + 2 * F.stripBytes, fingerprint: fp2, originStrip: 2)
+                memcpy(prev4, next4, frameBytes); memcpy(prev3, next3, frameBytes)
+                memset(raw4, 0x55, frameBytes); memset(raw3, 0x55, frameBytes)
+
+                // 2) Windowed tile-masked video + syncRawPrev unified blit + scroll-motion strips
+                fillPixelBuffer(pb) { p in
+                    // Mutate a 10-tile window in strips 20..35 (triggers route 9 tile-masked chroma)
+                    for y in (20 * F.rows)..<(35 * F.rows) {
+                        for x in (8 * 128)..<(18 * 128) {
+                            let r = Int(128.0 + 95.0 * sin(Double(x + 37) * 0.017 + Double(y) * 0.014))
+                            let g = Int(128.0 + 95.0 * cos(Double(x - 19) * 0.013 - Double(y) * 0.019))
+                            let b = Int(128.0 + 95.0 * sin(Double(x + y + 51) * 0.015))
+                            p[y * F.width + x] = packRGB(r, g, b, depth8: depth8)
+                        }
+                    }
+                    // Mutate 2 tiles in strip 5 (triggers route 1 motionPack)
+                    for y in (5 * F.rows)..<(6 * F.rows) {
+                        for x in 0..<256 { p[y * F.width + x] = packRGB(230, 50, 120, depth8: depth8) }
+                    }
+                }
+                try assertIdentical(pixel: pb, hasPrev: true, depth8: depth8, photoRank: !depth8,
+                                    chroma: true, mode: .smart420LowBandwidth, syncRawPrev: true,
+                                    cache4: cache4, cache3: cache3, label: "d8=\(depth8)-windowed-syncRawPrev")
+
+                // 3) Smart 4:2:2 + Lossless 4:4:4 photoRank check
+                try assertIdentical(pixel: pb, hasPrev: false, depth8: depth8, photoRank: !depth8,
+                                    chroma: true, mode: .smart422, syncRawPrev: false,
+                                    cache4: nil, cache3: nil, label: "d8=\(depth8)-smart422")
+                try assertIdentical(pixel: pb, hasPrev: false, depth8: depth8, photoRank: !depth8,
+                                    chroma: false, mode: .lossless444, syncRawPrev: false,
+                                    cache4: nil, cache3: nil, label: "d8=\(depth8)-lossless-photo")
+            }
+
+            // Quick warm benchmark: 15 full-5K RGB8 smart420LowBandwidth frames on Metal 4 vs Metal 3.
+            let benchPB = try F.buffer(depth8: true)
+            fillPixelBuffer(benchPB) { p in
+                for y in 0..<F.height {
+                    for x in 0..<F.width {
+                        let r = Int(128.0 + 100.0 * sin(Double(x) * 0.013 + Double(y) * 0.009))
+                        let g = Int(128.0 + 100.0 * cos(Double(x) * 0.011 - Double(y) * 0.015))
+                        let b = Int(128.0 + 100.0 * sin(Double(x + y) * 0.008))
+                        p[y * F.width + x] = packRGB(r, g, b, depth8: true)
+                    }
+                }
+            }
+            let skip = [Bool](repeating: false, count: F.count)
+            var t4 = [Double](), t3 = [Double]()
+            for iter in 0..<15 {
+                let s4 = DispatchTime.now().uptimeNanoseconds
+                _ = m4.runFrame(pixel: benchPB, diffSrc: prev4, prevRef: prev4, nextRef: next4, rawPrev: raw4,
+                                cache: nil, hasPrev: false, depth8: true, motionCopies: true,
+                                photoEnabled: true, photoRank: false, chromaEnabled: true,
+                                predict420: true, chromaTiles: true, qualityMode: .smart420LowBandwidth,
+                                lastMask: 0, forcedChangedMask: 0, prevChromaMask: 0, eligibleStashMask: 0,
+                                frameNumber: UInt64(iter), recentScrolls: [], skipMotion: skip, wireOutBuffer: wire4)
+                let e4 = Double(DispatchTime.now().uptimeNanoseconds - s4) / 1e6
+
+                let s3 = DispatchTime.now().uptimeNanoseconds
+                _ = m3.runFrame(pixel: benchPB, diffSrc: prev3, prevRef: prev3, nextRef: next3, rawPrev: raw3,
+                                cache: nil, hasPrev: false, depth8: true, motionCopies: true,
+                                photoEnabled: true, photoRank: false, chromaEnabled: true,
+                                predict420: true, chromaTiles: true, qualityMode: .smart420LowBandwidth,
+                                lastMask: 0, forcedChangedMask: 0, prevChromaMask: 0, eligibleStashMask: 0,
+                                frameNumber: UInt64(iter), recentScrolls: [], skipMotion: skip, wireOutBuffer: wire3)
+                let e3 = Double(DispatchTime.now().uptimeNanoseconds - s3) / 1e6
+                if iter >= 3 { t4.append(e4); t3.append(e3) }
+            }
+            t4.sort(); t3.sort()
+            print(String(format: "[Metal4Bench] full-5K smart420LowBW RGB8: M4 med=%.2f ms (min=%.2f) vs M3+Residency med=%.2f ms (min=%.2f)",
+                         t4[t4.count / 2], t4.first ?? 0, t3[t3.count / 2], t3.first ?? 0))
+
+            // Verify dirtyHintMask narrows GPU diff cleanly and matches full scan on touched strips.
+            let smallPB = try F.buffer(depth8: true)
+            fillPixelBuffer(smallPB) { p in
+                for i in 0..<(F.width * F.height) { p[i] = packRGB(30, 40, 50, depth8: true) }
+            }
+            let encHint = RetinaEncoder(motionCopies: true, photo: true, depth8: true, chroma: true,
+                                        predict420: true, chromaTiles: true, qualityMode: .smart420LowBandwidth)
+            let decHint = RetinaDecoder(depth8: true)
+            let initFrame = try XCTUnwrap(encHint.encode(smallPB, time: 0.0))
+            _ = try decHint.decode(initFrame)
+            // Mutate only strip 10 and pass exact dirtyHint = 1 << 10.
+            fillPixelBuffer(smallPB) { p in
+                for y in (10 * F.rows)..<(11 * F.rows) {
+                    for x in 0..<256 { p[y * F.width + x] = packRGB(240, 80, 30, depth8: true) }
+                }
+            }
+            let fHint = try XCTUnwrap(encHint.encode(smallPB, time: 0.016, dirtyHint: UInt64(1) << 10))
+            XCTAssertEqual(fHint.mask, UInt64(1) << 10)
+            let decOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            let expOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            defer { decOut.deallocate(); expOut.deallocate() }
+            copyPixelBuffer(try decHint.decode(fHint), into: decOut)
+            copyPixelBuffer(smallPB, into: expOut)
+            XCTAssertEqual(memcmp(decOut, expOut, F.pitch * F.height), 0, "dirtyHint strip-10 decode mismatch")
+
+            // Now mutate strip 20 while intentionally passing a WRONG dirtyHint (1 << 5) during initial 5-frame
+            // verification window -> encoder MUST detect missed strip, still emit strip 20, and auto-disable dirty hints!
+            fillPixelBuffer(smallPB) { p in
+                for y in (20 * F.rows)..<(21 * F.rows) {
+                    for x in 0..<256 { p[y * F.width + x] = packRGB(50, 240, 90, depth8: true) }
+                }
+            }
+            let fRecover = try XCTUnwrap(encHint.encode(smallPB, time: 0.032, dirtyHint: UInt64(1) << 5))
+            XCTAssertEqual(fRecover.mask, UInt64(1) << 20, "Verification scan must catch missed strip 20")
+            copyPixelBuffer(try decHint.decode(fRecover), into: decOut)
+            copyPixelBuffer(smallPB, into: expOut)
+            XCTAssertEqual(memcmp(decOut, expOut, F.pitch * F.height), 0, "Post-recovery decode mismatch")
         }
 
         /// Verifies Dirty-Strip Blit `RetinaGPUPresenter` across two recycled IOSurface drawables (ping-pong),
@@ -1359,6 +1782,167 @@
                 let m = hud.stripMask(for: drawA.texture)
                 XCTAssertNotEqual(m, 0)
                 XCTAssertEqual(m & ~F.fullMask, 0)
+            }
+        }
+
+        /// Verifies the 3-buffer VRAM reference ring in `RetinaGPUDecoder` stays bit-exact across 15 partial-strip
+        /// frames while 2 decoded frames remain pinned simultaneously, and verifies `RetinaEncoder.keepGPUWarm()`.
+        func testThreeBufferGPUDecoderRingAndMetal4KeepWarm() throws {
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let queue = try XCTUnwrap(device.makeCommandQueue())
+            let cpuOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            let gpuOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            defer { cpuOut.deallocate(); gpuOut.deallocate() }
+
+            let pb = try F.buffer(depth8: true)
+            let enc = RetinaEncoder(motionCopies: true, stripCacheSlots: 32, photo: true, photoRank: false,
+                                    depth8: true, chroma: true, predict420: true, chromaTiles: true,
+                                    qualityMode: .smart420LowBandwidth)
+            let cpuDec = RetinaDecoder(stripCacheSlots: 32, depth8: true)
+            let gpuDec = try XCTUnwrap(RetinaGPUDecoder(device: device, queue: queue, cacheSlots: 32, depth8: true))
+
+            fillPixelBuffer(pb) { p in
+                for y in 0..<F.height {
+                    for x in 0..<F.width {
+                        p[y * F.width + x] = packRGB((x / 10) & 255, (y / 12) & 255, ((x ^ y) / 16) & 255, depth8: true)
+                    }
+                }
+            }
+
+            var pinned = [RetinaGPUFrame]()
+            var expectedCPU = [Data]()
+            var t = 0.0
+            for step in 0..<15 {
+                if step > 0 {
+                    // Mutate 2 disjoint strips per frame so staleMasks carry spans 2+ frames across the 3-buffer ring.
+                    let sA = (step * 3) % F.count
+                    let sB = (step * 7 + 1) % F.count
+                    fillPixelBuffer(pb) { p in
+                        for s in [sA, sB] {
+                            for y in (s * F.rows)..<((s + 1) * F.rows) {
+                                for x in 0..<F.width {
+                                    p[y * F.width + x] = packRGB((x / 5 + step * 17) & 255, (y + step * 29) & 255, (step * 43) & 255, depth8: true)
+                                }
+                            }
+                        }
+                    }
+                }
+                if step == 5 {
+                    t += 1.0
+                    enc.keepGPUWarm(time: t)
+                }
+                t += 0.016
+                let wire = try XCTUnwrap(enc.encode(pb, time: t))
+                let c = try cpuDec.decode(wire)
+                copyPixelBuffer(c, into: cpuOut)
+                expectedCPU.append(Data(bytes: cpuOut, count: F.pitch * F.height))
+
+                // Decode while up to 2 prior frames are STILL pinned (impossible with a 2-buffer ring -> would deadlock!).
+                let g = try gpuDec.decode(wire)
+                pinned.append(g)
+                if pinned.count == 3 {
+                    let oldest = pinned.removeFirst()
+                    let exp = expectedCPU.removeFirst()
+                    try readGPUFrame(oldest, into: gpuOut, device: device, queue: queue)
+                    exp.withUnsafeBytes { raw in
+                        XCTAssertEqual(memcmp(raw.baseAddress!, gpuOut, F.pitch * F.height), 0, "3-buffer ring mismatch at step \(step)")
+                    }
+                    oldest.releasePin()
+                }
+            }
+            while !pinned.isEmpty {
+                let f = pinned.removeFirst()
+                let exp = expectedCPU.removeFirst()
+                try readGPUFrame(f, into: gpuOut, device: device, queue: queue)
+                exp.withUnsafeBytes { raw in
+                    XCTAssertEqual(memcmp(raw.baseAddress!, gpuOut, F.pitch * F.height), 0, "3-buffer ring tail mismatch")
+                }
+                f.releasePin()
+            }
+        }
+
+        func testPureScrollDoesNotTrapOnGPUAndKeepWarmMinGapIsBitExact() throws {
+            guard MTLCreateSystemDefaultDevice()?.hasUnifiedMemory == true else {
+                throw XCTSkip("Requires unified-memory Apple Silicon Metal encoder")
+            }
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let queue = try XCTUnwrap(device.makeCommandQueue())
+            let cpuOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            let gpuOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            let srcOut = UnsafeMutableRawPointer.allocate(byteCount: F.pitch * F.height, alignment: 16384)
+            defer { cpuOut.deallocate(); gpuOut.deallocate(); srcOut.deallocate() }
+
+            let pb = try F.buffer(depth8: true)
+            let enc = RetinaEncoder(motionCopies: true, stripCacheSlots: 32, photo: true, photoRank: false,
+                                    depth8: true, chroma: true, predict420: true, chromaTiles: true,
+                                    qualityMode: .smart420LowBandwidth)
+            let cpuDec = RetinaDecoder(stripCacheSlots: 32, depth8: true)
+            let gpuDec = try XCTUnwrap(RetinaGPUDecoder(device: device, queue: queue, cacheSlots: 32, depth8: true))
+
+            enc.cpuTimingSample = { _, _ in (1.5, 2.0) }
+
+            // Crisp desktop text/UI pattern.
+            fillPixelBuffer(pb) { p in
+                let bg = packRGB(28, 30, 36, depth8: true)
+                for y in 0..<F.height {
+                    let lineId = y / 18, gy = y % 18
+                    for x in 0..<F.width {
+                        let colId = x / 10, gx = x % 10
+                        let h = ((lineId &* 131) ^ (colId &* 37)) & 7
+                        let stroke = (gx >= 1 && gx <= 8 && (gy == 2 + h || gy == 14 - h))
+                        p[y * F.width + x] = stroke ? packRGB(210, 215, 225, depth8: true) : bg
+                    }
+                }
+            }
+
+            let f0 = try XCTUnwrap(enc.encode(pb, time: 0.0))
+            _ = try cpuDec.decode(f0)
+            try gpuDec.decode(f0).releasePin()
+
+            // Post-idle 1-strip edit demotes cleanly to CPU.
+            fillPixelBuffer(pb) { p in
+                for y in 64..<128 {
+                    for x in 100..<240 { p[y * F.width + x] = packRGB(240, 200, 90, depth8: true) }
+                }
+            }
+            let f1 = try XCTUnwrap(enc.encode(pb, time: 0.500))
+            XCTAssertFalse(enc.lastEncodedOnGPU)
+            _ = try cpuDec.decode(f1)
+            try gpuDec.decode(f1).releasePin()
+
+            // Continuous pure vertical scrolls with keepGPUWarm(minGap: 0.9) stay on CPU and remain byte-exact.
+            let scrollBg = packRGB(28, 30, 36, depth8: true)
+            let scrollFg = packRGB(210, 215, 225, depth8: true)
+            var t = 0.516
+            for step in 0..<10 {
+                fillPixelBuffer(pb) { p in
+                    memmove(p, p + 16 * F.width, (F.height - 16) * F.pitch)
+                    for y in (F.height - 16)..<F.height {
+                        let vy = y + (step + 1) * 16
+                        let lineId = vy / 18, gy = vy % 18
+                        for x in 0..<F.width {
+                            let colId = x / 10, gx = x % 10
+                            let h = ((lineId &* 131) ^ (colId &* 37)) & 7
+                            let stroke = (gx >= 1 && gx <= 8 && (gy == 2 + h || gy == 14 - h))
+                            p[y * F.width + x] = stroke ? scrollFg : scrollBg
+                        }
+                    }
+                }
+                let f = try XCTUnwrap(enc.encode(pb, time: t))
+                XCTAssertFalse(enc.lastEncodedOnGPU, "Pure scroll step \(step) should stay on fast CPU path")
+                XCTAssertEqual(enc.lastPhotoStrips, 0)
+                XCTAssertEqual(enc.lastChromaStrips, 0)
+                enc.keepGPUWarm(time: t, minGap: 0.9)
+
+                let c = try cpuDec.decode(f)
+                let g = try gpuDec.decode(f)
+                copyPixelBuffer(c, into: cpuOut)
+                try readGPUFrame(g, into: gpuOut, device: device, queue: queue)
+                g.releasePin()
+                copyPixelBuffer(pb, into: srcOut)
+                XCTAssertEqual(memcmp(cpuOut, gpuOut, F.pitch * F.height), 0, "GPU != CPU at scroll step \(step)")
+                XCTAssertEqual(memcmp(srcOut, gpuOut, F.pitch * F.height), 0, "Decoded != source at scroll step \(step)")
+                t += 0.016
             }
         }
     }

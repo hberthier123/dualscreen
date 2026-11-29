@@ -34,7 +34,12 @@ final class Sharing: ObservableObject {
         server = nil
         guard let folder, let link = model.link else { return }
         do {
-            server = try FileServer(root: folder, writable: UserDefaults.standard.bool(forKey: "files.write")) {
+            let generation = model.peerGeneration
+            server = try FileServer(root: folder, writable: UserDefaults.standard.bool(forKey: "files.write"), failure: { [weak self, weak model] error in
+                Task { @MainActor in
+                    if model?.peerGeneration == generation { self?.notice = error.localizedDescription }
+                }
+            }) {
                 ticket in link.send(ticket.offer)
             }
         } catch { notice = error.localizedDescription }
@@ -44,13 +49,20 @@ final class Sharing: ObservableObject {
             ticket = offered
             pinned = SHA256.hash(data: model.activePeer).map { String(format: "%02x", $0) }.joined()
             #if os(macOS)
-                if (try? ProviderBridge.publish(offered, peer: pinned)) != nil {
+                do {
+                    try ProviderBridge.publish(offered, peer: pinned)
                     let domain = NSFileProviderDomain(
                         identifier: .init(pinned), displayName: model.name.isEmpty ? "DualScreen" : model.name)
-                    NSFileProviderManager.add(domain) { _ in
-                        NSFileProviderManager(for: domain)?.signalEnumerator(for: .rootContainer) { _ in }
+                    NSFileProviderManager.add(domain) { [weak self] error in
+                        if let error {
+                            Task { @MainActor in self?.notice = error.localizedDescription }
+                            return
+                        }
+                        NSFileProviderManager(for: domain)?.signalEnumerator(for: .rootContainer) { error in
+                            if let error { Task { @MainActor in self?.notice = error.localizedDescription } }
+                        }
                     }
-                }
+                } catch { notice = error.localizedDescription }
             #endif
             refresh("")
         }
@@ -71,7 +83,8 @@ final class Sharing: ObservableObject {
         #else
             let text = UIPasteboard.general.string
         #endif
-        guard let text, text.utf8.count <= 65536 else { return }
+        guard let text else { return }
+        guard text.utf8.count <= 65536 else { notice = NSLocalizedString("clipboard.tooLarge", comment: ""); return }
         model.link?.send(.clipboardData(type: "public.utf8-plain-text", content: Data(text.utf8)))
     }
     func refresh(_ path: String) {

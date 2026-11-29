@@ -148,7 +148,7 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         ) -> OSSystemExtensionRequest.ReplacementAction { .replace }
         func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) { report?("camera.approval") }
         func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
-            report?("camera.activated")
+            report?(result == .willCompleteAfterReboot ? "camera.reboot" : "camera.activated")
         }
         func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
             report?(error.localizedDescription)

@@ -11,17 +11,21 @@ import SwiftUI
         private var gpu: Double?, presented: Double?, emitted = false, code: Int?
         func setGPU(_ t: Double, code: Int? = nil) { lock.lock(); gpu = t; self.code = code; lock.unlock() }
         func setPresented(_ t: Double) { lock.lock(); presented = t; lock.unlock() }
-        func complete(timing: RetinaTiming, drawn: Double) -> FrameTimingSample? {
+        func complete(timing: RetinaTiming, drawn: Double, entered: Double = 0) -> FrameTimingSample? {
             lock.lock(); defer { lock.unlock() }
             guard !emitted, let gpu, let presented else { return nil }
             emitted = true
             let stamped = code.map { timing.with(code: $0) } ?? timing
-            return FrameTimingSample(timing: stamped, drawn: drawn, gpuDone: gpu, presented: presented > 0 ? presented : nil)
+            return FrameTimingSample(timing: stamped, drawn: drawn, gpuDone: gpu, presented: presented > 0 ? presented : nil,
+                                     entered: entered)
         }
     }
     /// Receive timings for one frame, from header arrival to the GPU and the panel (CACurrentMediaTime seconds).
     struct FrameTimingSample {
         let timing: RetinaTiming, drawn: Double, gpuDone: Double, presented: Double?
+        /// `draw(in:)` entered on the main thread, before it asks for the drawable (0: not recorded). `drawn` is
+        /// taken once the frame is encoded, just before it is presented and committed.
+        var entered = 0.0
     }
 
     /// A filesystem write on the iMac can take several refresh periods. Keep both logs off the presentation thread.
@@ -80,6 +84,20 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         private var gpuPresenter: RetinaGPUPresenter?
         /// Frame shown by the GPU decode path; replacing it lets its pin go once its last draw has completed.
         private var gpuFrame: RetinaGPUFrame?
+        /// One decoded GPU frame may wait for the next VSync slot; the decoder uses three VRAM reference buffers.
+        /// Prevents frame overwrites when two frames arrive within one VBlank presentation-callback jitter window.
+        private var pendingGPUFrames = [RetinaGPUFrame]()
+        private static let pendingGPUQueueLimit = 1
+        /// Smooth 60 Hz presentation pacing under VSync (`present.smoothPacing`, default ON): uses Metal's
+        /// `present(_:afterMinimumDuration:)` during continuous motion so consecutive frames lock onto strictly
+        /// consecutive 60 Hz refreshes instead of doubling up or dropping.
+        private static let smoothPacing: Bool = UserDefaults.standard.object(forKey: "present.smoothPacing") as? Bool ?? true
+        /// Minimum presentation spacing (`present.minDurationMs`, default 10 ms — strictly > 8.33 ms so two frames
+        /// never collide in one 60 Hz VBlank, and < 16.67 ms with 6.6 ms jitter margin so a refresh is never skipped).
+        private static let smoothMinDuration: Double = {
+            let ms = UserDefaults.standard.object(forKey: "present.minDurationMs") as? Double ?? 10.0
+            return min(max(ms, 4.0), 15.0) / 1000.0
+        }()
         /// Statistics overlay, copied into every drawn frame (`RetinaHUD`).
         private(set) var hud: RetinaHUD?
         private var timedSequence: UInt64 = 0, lastDraw = 0.0, overlayDrawn = 0, overlayRetry = false
@@ -91,9 +109,10 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         /// Frames handed to the panel and not on it yet, and since when. With vsync each refresh shows one frame,
         /// so a second one presented in the same refresh would queue behind the first and every later frame behind
         /// it: a delay that only grows (the host's 60 frames a second and this panel's 60 Hz are two clocks). Here
-        /// a frame that arrives while one is waiting is held instead, and drawn when that one is on the panel; a
-        /// newer frame replaces a held one, which is then never shown.
+        /// a frame that arrives while the pipeline is full is queued (up to 2) and drawn as soon as an in-flight
+        /// frame reaches the panel.
         private var inFlight = 0, inFlightSince = 0.0, heldFrame = false
+        private var retryWork: DispatchWorkItem?
         /// Changes whenever the count is started over, so that a frame presented before that does not count down
         /// one presented after it (which would let two frames into one refresh from then on).
         private var flightEpoch: UInt64 = 0
@@ -103,23 +122,54 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             defer { skipped = 0 }
             return skipped
         }
+        private var sessionVSync: Bool?
+        func setSessionVSync(_ enabled: Bool?) {
+            sessionVSync = enabled
+            applyPresentMode()
+        }
         func applyPresentMode() {
-            let wanted = UserDefaults.standard.object(forKey: "present.vsync") as? Bool ?? false
-            guard wanted != syncPresent || (view?.layer as? CAMetalLayer)?.displaySyncEnabled != wanted else { return }
+            let wanted = sessionVSync ?? (UserDefaults.standard.object(forKey: "present.vsync") as? Bool ?? false)
+            let layer = view?.layer as? CAMetalLayer
+            guard wanted != syncPresent || layer?.displaySyncEnabled != wanted else { return }
             syncPresent = wanted
-            (view?.layer as? CAMetalLayer)?.displaySyncEnabled = wanted
+            layer?.displaySyncEnabled = wanted
+            if wanted, UserDefaults.standard.integer(forKey: "present.drawables") == 0 {
+                layer?.maximumDrawableCount = 3
+            }
             resetFlight()
-            if heldFrame { drawHeld() }
+            if !wanted, !pendingGPUFrames.isEmpty {
+                let newest = pendingGPUFrames.removeLast()
+                pendingGPUFrames.removeAll(keepingCapacity: true)
+                sequence &+= 1
+                pixel = nil
+                gpuFrame = newest
+                blitter?.reset()
+                drawHeld()
+            } else if !pendingGPUFrames.isEmpty {
+                drainPendingGPUFrames()
+            } else if heldFrame {
+                drawHeld()
+            }
         }
         private func resetFlight() {
+            retryWork?.cancel()
+            retryWork = nil
             inFlight = 0
             flightEpoch &+= 1
         }
-        /// Whether the frame just shown has to wait for the one before it to reach the panel. A presented frame
+        /// Maximum frames allowed in flight simultaneously under VSync (`present.vsyncDepth`, default 2, range 1...3).
+        /// Allowing 2 in flight lets frame N+1 prepare for VBlank k+1 while frame N is latched/scanning out on VBlank k
+        /// (full 60 fps instead of locking to 30 fps when `addPresentedHandler` fires after scan-out), while still
+        /// capping queued depth so drift between the host and panel 60 Hz clocks never builds unbounded latency.
+        private static let vsyncMaxInFlight: Int = {
+            let v = UserDefaults.standard.integer(forKey: "present.vsyncDepth")
+            return v > 0 ? min(max(v, 1), 3) : 2
+        }()
+        /// Whether the frame just shown has to wait for an earlier one to reach the panel. A presented frame
         /// that never reports back (panel asleep, window covered) stops counting after a few refreshes.
         private func mustHold() -> Bool {
-            guard syncPresent, inFlight > 0 else { return false }
-            if CACurrentMediaTime() - inFlightSince > (inFlight > 1 ? 0.25 : 0.05) {
+            guard syncPresent, inFlight >= Self.vsyncMaxInFlight else { return false }
+            if CACurrentMediaTime() - inFlightSince > (inFlight > 1 ? 0.12 : 0.05) {
                 resetFlight()
                 return false
             }
@@ -129,7 +179,31 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             guard epoch == flightEpoch else { return }
             inFlight = max(0, inFlight - 1)
             if inFlight > 0 { inFlightSince = CACurrentMediaTime() }
-            if heldFrame, inFlight == 0 { drawHeld() }
+            if !pendingGPUFrames.isEmpty {
+                drainPendingGPUFrames()
+            } else if heldFrame, inFlight < Self.vsyncMaxInFlight {
+                drawHeld()
+            }
+        }
+        private func drainPendingGPUFrames() {
+            while !pendingGPUFrames.isEmpty {
+                if mustHold() {
+                    heldFrame = true
+                    retryHeld(after: inFlight > 1 ? 0.10 : 0.05, startingOver: true)
+                    return
+                }
+                let next = pendingGPUFrames.removeFirst()
+                sequence &+= 1
+                pixel = nil
+                gpuFrame = next
+                blitter?.reset()
+                drawHeld()
+                if heldFrame {
+                    // Drawable pool was temporarily busy; keep this frame at the head so retry draws it in order.
+                    pendingGPUFrames.insert(next, at: 0)
+                    return
+                }
+            }
         }
         /// Show the current picture: now, or once the frame before it is on the panel (vsync only).
         private func presentNow() {
@@ -137,7 +211,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 if heldFrame { skipped += 1 }
                 heldFrame = true
                 // Should the frame in flight never report (its drawable was dropped), this one still shows.
-                retryHeld(after: 0.05, startingOver: true)
+                retryHeld(after: inFlight > 1 ? 0.10 : 0.05, startingOver: true)
                 return
             }
             drawHeld()
@@ -151,13 +225,22 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             if heldFrame { retryHeld(after: 0.02, startingOver: false) }
         }
         private func retryHeld(after delay: Double, startingOver: Bool) {
+            retryWork?.cancel()
             let waiting = sequence
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.heldFrame, self.sequence == waiting else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.retryWork = nil
+                guard self.heldFrame, self.sequence == waiting else { return }
                 if startingOver { self.resetFlight() }
+                if !self.pendingGPUFrames.isEmpty {
+                    self.drainPendingGPUFrames()
+                    return
+                }
                 self.view?.draw()
                 self.heldFrame = false  // one retry per picture: no polling while the window cannot draw
             }
+            retryWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
         /// Draw the current picture again so that a changed overlay shows while no new frame arrives. Frames that
         /// are flowing carry the overlay themselves, so within half a second of the last draw this waits to see
@@ -183,6 +266,33 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         /// The host's pointer, drawn on the iMac as a Core Animation layer over the picture: one `position` write
         /// per update, no implicit animation, no AppKit layout (layer design: Gemini 4 Neon High).
         private let pointer = PointerLayer()
+        /// Switches for bisecting the pointer path on a running display, all ON unless set to NO (read at launch):
+        /// `cursor.warpAsync` issues hardware warps on `CursorWarper`'s queue instead of the main thread;
+        /// `pointer.detachOverlays` keeps the pointer layer (and RetinaPanel's hint) out of the view while hidden,
+        /// so the Metal layer is the only layer in it; `pointer.holdHardware` lets RetinaPanel keep the hardware
+        /// path while its window is not key (`RetinaPanel.updateHardwarePointer`).
+        static let warpAsync = UserDefaults.standard.object(forKey: "cursor.warpAsync") as? Bool ?? true
+        static let detachOverlays = UserDefaults.standard.object(forKey: "pointer.detachOverlays") as? Bool ?? true
+        static let holdHardware = UserDefaults.standard.object(forKey: "pointer.holdHardware") as? Bool ?? true
+        private let warper: CursorWarper? = FrameSurface.warpAsync ? CursorWarper(minInterval: FrameSurface.warpMinInterval) : nil
+        private var hardwareMoves = 0, layerMoves = 0, mainWarps = 0, shapeUpdates = 0
+        /// Pointer work since the last call, for the per-second log line: positions handed to the hardware cursor,
+        /// moves of the layer, warps issued, shapes set, and how many layers sit in the view with the Metal layer.
+        func takePointerStats() -> (hardware: Int, layer: Int, warps: Int, shapes: Int, overlays: Int) {
+            defer { hardwareMoves = 0; layerMoves = 0; mainWarps = 0; shapeUpdates = 0 }
+            return (hardwareMoves, layerMoves, mainWarps + (warper?.takeIssued() ?? 0), shapeUpdates,
+                    view?.layer?.sublayers?.count ?? 0)
+        }
+        /// Leaving the hardware path: nothing still queued, on either thread, may move the cursor afterwards.
+        private func forgetWarps() {
+            cancelPendingWarp()
+            if lastWarpedPoint != nil { warper?.cancel() }
+            lastWarpedPoint = nil
+        }
+        private func hidePointerLayer() {
+            pointer.hide()
+            if Self.detachOverlays, pointer.superlayer != nil { pointer.removeFromSuperlayer() }
+        }
         var localMouse = false { didSet { placePointer() } }
         var cursorUpdated: ((NSCursor) -> Void)?
         /// Move the iMac's hardware cursor to the host position instead of drawing the layer (`pointer.hardware`):
@@ -190,7 +300,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         var hardwarePointer = false {
             didSet {
                 if !hardwarePointer {
-                    lastWarpedPoint = nil
+                    forgetWarps()
                     setHardwareCursorHidden(false)
                 }
                 placePointer()
@@ -198,9 +308,40 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         }
         private var hardwareCursorHidden = false
         private var lastWarpedPoint: CGPoint?
+        private var lastWarpAt = 0.0
+        private var pendingWarpPoint: CGPoint?
+        private var warpWork: DispatchWorkItem?
+        /// Cap hardware cursor `CGWarpMouseCursorPosition` IPC rate (`cursor.warpMaxHz`, default 120 Hz; 0 = unthrottled).
+        /// Calling `CGWarpMouseCursorPosition` 400-530 times/s on a 60 Hz display thrashes WindowServer and drops
+        /// video frames on macOS Ventura; 120 Hz (2x panel refresh) stays silky smooth with 4.5x fewer WindowServer IPCs.
+        private static let warpMinInterval: Double = {
+            if let v = UserDefaults.standard.object(forKey: "cursor.warpMaxHz") as? Double {
+                return v <= 0 ? 0 : (1.0 / min(max(v, 30.0), 1000.0))
+            }
+            return 1.0 / 120.0
+        }()
         private var pointerPosition: CGPoint?
         private var pointerHotSpot = NSCursor.arrow.hotSpot
         private var pointerImage: NSImage?
+        private func cancelPendingWarp() {
+            warpWork?.cancel()
+            warpWork = nil
+            pendingWarpPoint = nil
+        }
+        private func flushPendingWarp() {
+            warpWork = nil
+            guard hardwarePointer, !localMouse, let target = pendingWarpPoint else {
+                pendingWarpPoint = nil
+                return
+            }
+            pendingWarpPoint = nil
+            if target != lastWarpedPoint {
+                CGWarpMouseCursorPosition(target)
+                mainWarps += 1
+                lastWarpedPoint = target
+                lastWarpAt = CACurrentMediaTime()
+            }
+        }
         private func setHardwareCursorHidden(_ hidden: Bool) {
             guard hidden != hardwareCursorHidden else { return }
             hardwareCursorHidden = hidden
@@ -211,6 +352,8 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             }
         }
         deinit {
+            cancelPendingWarp()
+            warper?.cancel()
             if hardwareCursorHidden { CGDisplayShowCursor(CGMainDisplayID()) }
         }
         func point(_ value: CGPoint?) {
@@ -225,22 +368,46 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                   let w = info[kCGImagePropertyPixelWidth] as? Int, let h = info[kCGImagePropertyPixelHeight] as? Int,
                   (1...256).contains(w), (1...256).contains(h),
                   let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
+            shapeUpdates += 1
             let size = CGSize(width: CGFloat(w)/2, height: CGFloat(h)/2)
             let picture = NSImage(cgImage: image, size: size)
             pointerImage = picture
             pointerHotSpot = CGPoint(x: hotX * size.width, y: hotY * size.height)
             pointer.setShape(image, size: size, hotX: hotX, hotY: hotY)
-            cursorUpdated?(NSCursor(image: picture, hotSpot: pointerHotSpot))
+            // A fresh `NSCursor(image:)` is a new cursor image for WindowServer to register every time the host's
+            // pointer changes shape; the same few shapes come back constantly (arrow, I-beam, hand), so keep them.
+            let key = ShapeKey(data: data, hotX: hotX, hotY: hotY)
+            let cursor: NSCursor
+            if Self.shapeCache, let known = shapeCursors[key] {
+                cursor = known
+                shapeCacheHits += 1
+            } else {
+                cursor = NSCursor(image: picture, hotSpot: pointerHotSpot)
+                if Self.shapeCache {
+                    if shapeCursors.count >= 64 { shapeCursors.removeAll(keepingCapacity: true) }
+                    shapeCursors[key] = cursor
+                }
+            }
+            cursorUpdated?(cursor)
             placePointer()
         }
+        private struct ShapeKey: Hashable { let data: Data, hotX: Double, hotY: Double }
+        /// `cursor.shapeCache` (default ON): reuse the `NSCursor` of a shape seen before.
+        private static let shapeCache = UserDefaults.standard.object(forKey: "cursor.shapeCache") as? Bool ?? true
+        private var shapeCursors: [ShapeKey: NSCursor] = [:]
+        /// Shapes answered from `shapeCursors` since the panel last logged.
+        private var shapeCacheHits = 0
+        func takeShapeCacheHits() -> Int { defer { shapeCacheHits = 0 }; return shapeCacheHits }
         private func placePointer() {
             let source = gpuFrame != nil ? CGSize(width: RetinaFrame.width, height: RetinaFrame.height)
                 : pixel.map { CGSize(width: CVPixelBufferGetWidth($0), height: CVPixelBufferGetHeight($0)) }
-            if hardwarePointer, !localMouse, let view, let window = view.window, window.isKeyWindow, NSApp.isActive,
-               let primary = NSScreen.screens.first {
-                pointer.hide()
+            // RetinaPanel clears `hardwarePointer` whenever the hardware path has to end; the key-window test here
+            // only remains for `pointer.holdHardware` NO.
+            if hardwarePointer, !localMouse, let view, let window = view.window,
+               Self.holdHardware || (window.isKeyWindow && NSApp.isActive), let primary = NSScreen.screens.first {
+                hidePointerLayer()
                 guard let p = pointerPosition, let source else {
-                    lastWarpedPoint = nil
+                    forgetWarps()
                     setHardwareCursorHidden(true)
                     return
                 }
@@ -248,19 +415,47 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 let at = CGPoint(x: fit.minX + p.x * fit.width, y: fit.maxY - p.y * fit.height)
                 // View point -> screen (bottom-left origin) -> CG global (top-left of the primary display).
                 let onScreen = window.convertPoint(toScreen: view.convert(at, to: nil))
-                let target = CGPoint(x: onScreen.x, y: primary.frame.maxY - onScreen.y)
-                if target != lastWarpedPoint {
-                    CGWarpMouseCursorPosition(target)
-                    lastWarpedPoint = target
+                let target = CGPoint(x: (onScreen.x * 2).rounded() * 0.5,
+                                     y: ((primary.frame.maxY - onScreen.y) * 2).rounded() * 0.5)
+                if let warper {
+                    // `lastWarpedPoint` is the last target handed over: the queue warps to the newest one.
+                    if target != lastWarpedPoint {
+                        hardwareMoves += 1
+                        lastWarpedPoint = target
+                        warper.warp(to: target)
+                    }
+                } else if target != lastWarpedPoint {
+                    if target != pendingWarpPoint { hardwareMoves += 1 }
+                    let now = CACurrentMediaTime()
+                    let minGap = Self.warpMinInterval
+                    let elapsed = now - lastWarpAt
+                    if minGap == 0 || elapsed >= minGap {
+                        cancelPendingWarp()
+                        CGWarpMouseCursorPosition(target)
+                        mainWarps += 1
+                        lastWarpedPoint = target
+                        lastWarpAt = now
+                    } else {
+                        pendingWarpPoint = target
+                        if warpWork == nil {
+                            let item = DispatchWorkItem { [weak self] in self?.flushPendingWarp() }
+                            warpWork = item
+                            DispatchQueue.main.asyncAfter(deadline: .now() + (minGap - elapsed), execute: item)
+                        }
+                    }
+                } else {
+                    cancelPendingWarp()
                 }
                 setHardwareCursorHidden(false)
                 return
             }
-            lastWarpedPoint = nil
+            forgetWarps()
             setHardwareCursorHidden(false)
-            guard !localMouse, let view, let p = pointerPosition, let source else { pointer.hide(); return }
+            guard !localMouse, let view, let p = pointerPosition, let source else { hidePointerLayer(); return }
             let fit = PictureGeometry.rect(source: source, canvas: view.bounds.size)
             let at = CGPoint(x: fit.minX + p.x * fit.width, y: fit.maxY - p.y * fit.height)
+            if pointer.superlayer == nil { view.layer?.addSublayer(pointer); pointer.applyPendingShape() }
+            if pointer.isHidden || pointer.position != at { layerMoves += 1 }
             pointer.place(at, contentsScale: view.window?.backingScaleFactor ?? 2)
         }
     #endif
@@ -291,7 +486,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 pointer.setShape(arrow, size: size, hotX: NSCursor.arrow.hotSpot.x / size.width,
                                  hotY: NSCursor.arrow.hotSpot.y / size.height)
             }
-            view.layer?.addSublayer(pointer)
+            if !Self.detachOverlays { view.layer?.addSublayer(pointer); pointer.applyPendingShape() }
         #endif
         (view.layer as? CAMetalLayer)?.colorspace = outputColorSpace
         #if os(macOS)
@@ -302,7 +497,11 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 syncPresent = d.object(forKey: "present.vsync") as? Bool ?? false
                 layer.displaySyncEnabled = syncPresent
                 let count = d.integer(forKey: "present.drawables")
-                if count == 2 || count == 3 { layer.maximumDrawableCount = count }
+                if count == 2 || count == 3 {
+                    layer.maximumDrawableCount = count
+                } else if syncPresent {
+                    layer.maximumDrawableCount = 3
+                }
                 layer.isOpaque = true
             }
         #endif
@@ -342,12 +541,9 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         redraw()
     }
     #if os(macOS)
-        /// Show a frame decoded on the GPU (native 5K path): drawn now, straight from the decoder's VRAM buffer.
+        /// Show a frame decoded on the GPU (native 5K path): drawn now, or queued FIFO under VSync for smooth 60 Hz pacing.
         func show(_ frame: RetinaGPUFrame) {
-            sequence &+= 1
-            pixel = nil
-            gpuFrame = frame
-            blitter?.reset()
+            let hadGPUFrame = gpuFrame != nil
             if let view {
                 let format: MTLPixelFormat = frame.depth8 ? .bgra8Unorm : .bgr10a2Unorm
                 if view.colorPixelFormat != format || outputColorSpace.name != CGColorSpace.displayP3 {
@@ -355,10 +551,30 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                     outputColorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
                     (view.layer as? CAMetalLayer)?.colorspace = outputColorSpace
                 }
-                placePointer()
+                if syncPresent {
+                    pendingGPUFrames.append(frame)
+                    while pendingGPUFrames.count > Self.pendingGPUQueueLimit {
+                        pendingGPUFrames.removeFirst()
+                        skipped += 1
+                    }
+                    drainPendingGPUFrames()
+                    if !hadGPUFrame { placePointer() }
+                    return
+                }
+                sequence &+= 1
+                pixel = nil
+                gpuFrame = frame
+                pendingGPUFrames.removeAll(keepingCapacity: true)
+                blitter?.reset()
+                if !hadGPUFrame { placePointer() }
                 presentNow()
                 return
             }
+            sequence &+= 1
+            pixel = nil
+            gpuFrame = frame
+            pendingGPUFrames.removeAll(keepingCapacity: true)
+            blitter?.reset()
             redraw()
         }
         func resetPresenter() { gpuPresenter?.reset() }
@@ -369,7 +585,11 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         pixel = nil
         #if os(macOS)
             gpuFrame = nil
+            pendingGPUFrames.removeAll(keepingCapacity: true)
             heldFrame = false
+            retryWork?.cancel()
+            retryWork = nil
+            cancelPendingWarp()
             blitter?.reset()
             gpuPresenter?.reset()
             point(nil)
@@ -391,13 +611,24 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         redraw()
     }
     func draw(in view: MTKView) {
+        #if os(macOS)
+            let entered = CACurrentMediaTime()
+        #endif
         guard let drawable = view.currentDrawable, let command = queue?.makeCommandBuffer(), let context else { return }
         #if os(macOS)
             let hudMask = hud?.stripMask(for: drawable.texture) ?? 0
             let copied = gpuFrame.map { gpuPresenter?.encode($0, to: drawable.texture, in: command, hudStripMask: hudMask) == true }
                 ?? pixel.map { blitter?.copy($0, to: drawable.texture, in: command) == true } ?? false
+            if gpuFrame != nil && !copied {
+                skipped += 1
+                heldFrame = false
+                gpuPresenter?.reset()
+                return
+            }
+            let hasPicture = gpuFrame != nil || pixel != nil
         #else
             let copied = false
+            let hasPicture = pixel != nil
         #endif
         if !copied {
             let bounds = CGRect(origin: .zero, size: view.drawableSize)
@@ -419,14 +650,18 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         let submitted = sequence
         #if os(macOS)
             let shown = gpuFrame
+            let prevDraw = lastDraw
             lastDraw = CACurrentMediaTime()
             heldFrame = false
+            retryWork?.cancel()
+            retryWork = nil
             if syncPresent {
                 if inFlight == 0 { inFlightSince = lastDraw }
                 inFlight += 1
                 let epoch = flightEpoch
                 drawable.addPresentedHandler { [weak self] _ in DispatchQueue.main.async { self?.presentedOne(epoch) } }
             }
+            let useSmoothPacing = syncPresent && Self.smoothPacing && (inFlight > 1 || (lastDraw - prevDraw) < 0.045)
             if let hud { overlayDrawn = hud.encode(to: drawable.texture, in: command) }
             // One timing sample per frame: drawing the same picture again (overlay refresh, resize) is not a frame.
             let firstDraw = submitted != timedSequence
@@ -438,7 +673,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 // GPU frames carry their probe code in VRAM: read it once the draw (ordered after the decode) is done.
                 // Only the completion handler holds the frame, so its pin is not kept until scan-out.
                 func finish() {
-                    guard let sample = state.complete(timing: timing, drawn: drawn) else { return }
+                    guard let sample = state.complete(timing: timing, drawn: drawn, entered: entered) else { return }
                     DispatchQueue.main.async { onTiming(sample) }
                 }
                 command.addCompletedHandler { _ in
@@ -449,7 +684,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 drawable.addPresentedHandler { drawable in state.setPresented(drawable.presentedTime); finish() }
             }
         #endif
-        if (pixel != nil || gpuFrame != nil) && submitted > reported {
+        if hasPicture && submitted > reported {
             drawable.addPresentedHandler { [weak self] drawable in
                 guard drawable.presentedTime > 0 else { return }
                 DispatchQueue.main.async {
@@ -459,12 +694,75 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 }
             }
         }
-        command.present(drawable)
+        #if os(macOS)
+            if useSmoothPacing {
+                command.present(drawable, afterMinimumDuration: Self.smoothMinDuration)
+            } else {
+                command.present(drawable)
+            }
+        #else
+            command.present(drawable)
+        #endif
         command.commit()
     }
 }
 
 #if os(macOS)
+    /// Hardware cursor warps, off the main thread (`cursor.warpAsync`). `CGWarpMouseCursorPosition` is a synchronous
+    /// round trip to WindowServer, and the main thread is the one that draws. Only the newest target is ever kept:
+    /// a warp is followed, `minInterval` later at the earliest, by one warp to wherever the pointer is by then, so a
+    /// burst of positions never becomes a backlog (`minInterval` 0: as fast as WindowServer answers).
+    final class CursorWarper: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "net.dualscreen.cursor.warp", qos: .userInteractive)
+        private let state = NSLock(), issuing = NSLock()
+        private var target: CGPoint?, draining = false, issued = 0
+        private var lastAt = 0.0  // `queue` only
+        private let minInterval: Double
+        init(minInterval: Double) { self.minInterval = minInterval }
+        func warp(to point: CGPoint) {
+            state.lock()
+            target = point
+            let start = !draining
+            draining = true
+            state.unlock()
+            if start { queue.async { self.drain() } }
+        }
+        /// Drops the target not warped to yet, and returns once no warp is in flight: none lands after this.
+        func cancel() {
+            state.lock()
+            target = nil
+            state.unlock()
+            issuing.lock()
+            issuing.unlock()
+        }
+        /// Warps issued since the last call.
+        func takeIssued() -> Int {
+            state.lock()
+            defer { issued = 0; state.unlock() }
+            return issued
+        }
+        private func drain() {
+            while true {
+                let wait = minInterval - (CACurrentMediaTime() - lastAt)
+                if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                issuing.lock()
+                state.lock()
+                guard let next = target else {
+                    draining = false
+                    state.unlock()
+                    issuing.unlock()
+                    return
+                }
+                target = nil
+                issued += 1
+                state.unlock()
+                CGWarpMouseCursorPosition(next)
+                lastAt = CACurrentMediaTime()
+                issuing.unlock()
+            }
+        }
+    }
+
     /// Pointer overlay layer (main thread only). The anchor sits on the hot spot, so a move is one `position` write.
     final class PointerLayer: CALayer {
         override class func defaultAction(forKey event: String) -> CAAction? { nil }
@@ -476,7 +774,22 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         }
         override init(layer: Any) { super.init(layer: layer) }
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+        /// A shape that arrived while the layer was out of the view; `applyPendingShape()` after attaching.
+        private var pendingShape: (image: CGImage, size: CGSize, hotX: Double, hotY: Double)?
+        func applyPendingShape() {
+            guard let p = pendingShape, superlayer != nil else { return }
+            pendingShape = nil
+            setShape(p.image, size: p.size, hotX: p.hotX, hotY: p.hotY)
+        }
         func setShape(_ image: CGImage, size: CGSize, hotX: Double, hotY: Double) {
+            // Measured on the iMac: a Core Animation transaction here, even for a layer that is in no view, makes
+            // WindowServer hold the Metal layer's next presents for one to two refreshes (header→glass p95 4 ms ->
+            // 26-30 ms at 5 shape changes/s). The hardware pointer path never shows this layer: keep the shape.
+            guard superlayer != nil else {
+                pendingShape = (image, size, hotX, hotY)
+                return
+            }
+            pendingShape = nil
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             contents = image
@@ -636,8 +949,16 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         var enabled = false { didSet { window?.invalidateCursorRects(for: self) } }
         /// Hardware-pointer mode shows the host's shape on the iMac's own cursor even outside control mode.
         var hardware = false { didSet { window?.invalidateCursorRects(for: self) } }
-        var shape: NSCursor = .arrow { didSet { window?.invalidateCursorRects(for: self) } }
+        /// `cursor.shapeRects` NO (default; YES restores invalidating on every shape): while the hardware pointer owns the cursor (`setsShapeDirectly`), a new shape is
+        /// only `set()`, and the cursor rect picks it up the next time rects are rebuilt.
+        static let shapeRects = UserDefaults.standard.object(forKey: "cursor.shapeRects") as? Bool ?? false
+        var setsShapeDirectly = false
+        var shape: NSCursor = .arrow {
+            didSet { if Self.shapeRects || !setsShapeDirectly { window?.invalidateCursorRects(for: self) } }
+        }
         var send: ((Message) -> Void)?
+        /// Local mouse events that reached this view, and those forwarded to the host, since RetinaPanel last logged.
+        var mouseHandled = 0, mouseSent = 0
         private var mouseTracking: NSTrackingArea?
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -649,6 +970,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         }
         override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(convert(point, from: superview)) ? self : nil }
         func mouse(_ e: NSEvent, action: UInt64) {
+            mouseHandled += 1
             guard enabled else { return }
             let scroll = action == 3
             let button = scroll ? 0 : e.buttonNumber
@@ -658,6 +980,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             let dragging = e.type == .leftMouseDragged || e.type == .rightMouseDragged || e.type == .otherMouseDragged
             guard area.width > 0, area.height > 0, area.contains(p) || dragging || action == 2 else { return }
             let wireAction: UInt64 = scroll && !e.hasPreciseScrollingDeltas ? 4 : action
+            mouseSent += 1
             send?(.pointerEvents(action: wireAction, x: min(1, max(0, (p.x-area.minX)/area.width)),
                 y: min(1, max(0, (area.maxY-p.y)/area.height)), button: UInt64(button),
                 deltaX: scroll ? e.scrollingDeltaX : 0, deltaY: scroll ? e.scrollingDeltaY : 0))
@@ -691,13 +1014,25 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         /// the iMac is detached meanwhile, re-attached in control mode, when inactive, and on close).
         private let hardwarePointer = UserDefaults.standard.object(forKey: "pointer.hardware") as? Bool ?? true
         private var hardwareActive = false
+        /// The hardware path with this panel key in the active app (the only state in which the iMac's mouse is
+        /// detached), as opposed to held without the keyboard: see `updateHardwarePointer`.
+        private var hardwareFocused = false
+        private var unfocusedSince: Double?, holdBroken = false, lastReclaim = 0.0
+        /// `pointer.activateOnOpen` (default ON): opening a session's panel activates the app, so a display started
+        /// in the background (relaunched by its agent) gets the hardware pointer too.
+        private static let activateOnOpen = UserDefaults.standard.object(forKey: "pointer.activateOnOpen") as? Bool ?? true
+        /// `pointer.reclaimFocus` (default ON): while the hardware pointer is held without the keyboard, ask for
+        /// the keyboard back (at most every 2 s, never once the iMac's own mouse or keyboard was touched).
+        private static let reclaimFocus = UserDefaults.standard.object(forKey: "pointer.reclaimFocus") as? Bool ?? true
         var inputSender: ((Message) -> Void)? {
             willSet { if newValue == nil { releaseControl() } }
             didSet { (window.contentView as? PanelMetalView)?.send = inputSender }
         }
         private var last = ProcessInfo.processInfo.systemUptime, count = 0, received = 0, payload = 0
+        private var fpsMeter = RetinaFPSMeter()
+        private var displayedHUDFPS: Int?
         private var route = "IP"
-        private var timer: Timer?
+        private var timer: Timer?, hudTimer: Timer?
         var onPresented: (() -> Void)?
         func show(_ pixel: CVPixelBuffer, bytes: Int, route: String) {
             self.route = route
@@ -719,8 +1054,12 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             let presented = count == 0 && received > 0 ? "unconfirmed" : String(format: "%.1f fps", Double(count) / elapsed)
             surface.applyPresentMode()
             let skipped = surface.takeSkipped()
-            let delays = updateOverlay(elapsed: elapsed, format: surfaceFormat + " · " + color + (surface.syncPresent ? " · vsync" : " · vsync off"))
+            let pointerField = pointerLog()
+            let drawable = view?.drawableSize ?? .zero
+            let resolution = "\(RetinaFrame.width) × \(RetinaFrame.height) → \(Int(drawable.width)) × \(Int(drawable.height))"
+            let delays = updateOverlay(elapsed: elapsed, skipped: skipped, resolution: resolution, format: surfaceFormat + " · " + color + (surface.syncPresent ? " · vsync" : " · vsync off"))
                 + (surface.syncPresent ? " | vsync, \(skipped) frames replaced before their refresh" : " | vsync off")
+                + pointerField
             if received > 0 || !samples.isEmpty || cursorUpdates > 0 {
                 func pct(_ v: [Double], _ p: Double) -> Double {
                     guard !v.isEmpty else { return .nan }
@@ -748,6 +1087,84 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             samples.removeAll(keepingCapacity: true)
             cursorUpdates = 0
             last = now; count = 0; received = 0; payload = 0
+            applySyntheticMouse()
+        }
+        /// The end of the per-second log line: which pointer path ran and how often (`hw`: positions handed to the
+        /// hardware cursor, `layer`: moves of the pointer layer, else `idle`), warps issued, cursor shapes set, the
+        /// mode (`hw`, `hw-held` without the keyboard, `layer`, `local` in control mode), layers in the view besides
+        /// the Metal layer, then where a frame's time went (decode handed over → `draw(in:)` entered on the main
+        /// thread → drawable taken and frame encoded → GPU done → glass) and the local mouse events handled.
+        private func pointerLog() -> String {
+            let p = surface.takePointerStats()
+            let view = window.contentView as? PanelMetalView
+            let handled = view?.mouseHandled ?? 0, sent = view?.mouseSent ?? 0
+            view?.mouseHandled = 0
+            view?.mouseSent = 0
+            var path = [String]()
+            if p.hardware > 0 { path.append("hw \(p.hardware) Hz") }
+            if p.layer > 0 { path.append("layer \(p.layer) Hz") }
+            let mode = keyboardMonitor != nil ? "local" : (hardwareActive ? (hardwareFocused ? "hw" : "hw-held") : "layer")
+            func p95(_ v: [Double]) -> Double {
+                guard !v.isEmpty else { return .nan }
+                let s = v.sorted()
+                return s[min(s.count - 1, Int(Double(s.count - 1) * 0.95))] * 1000
+            }
+            let timed = samples.filter { $0.entered > 0 }
+            return " | pointer " + (path.isEmpty ? "idle" : path.joined(separator: " + "))
+                + ", \(p.warps) warps, \(p.shapes) shapes (\(surface.takeShapeCacheHits()) cached), mode \(mode), overlays \(p.overlays)"
+                + String(format: " | decoded→draw ms p95 %.1f | draw→present ms p95 %.1f | gpuDone→glass ms p95 %.1f | local mouse %d (%d sent)",
+                         p95(timed.map { $0.entered - $0.timing.decoded }), p95(timed.map { $0.drawn - $0.entered }),
+                         p95(samples.compactMap { s in s.presented.map { $0 - s.gpuDone } }), handled, sent)
+        }
+        /// `debug.localMouseHz` (0: off; read every second, so `defaults write` works on a running display): in
+        /// control mode, stand in for the iMac's own mouse for 8 s at that rate. Each tick posts a mouse-moved event
+        /// to this window through the application's event queue (`debug.localMouseDirect` YES calls the view's
+        /// handler instead), so it is handled and forwarded to the host like a real one, and moves the hardware
+        /// cursor along the same small circle (`debug.localMouseWarp` NO leaves the cursor alone). The switch
+        /// clears itself when the run ends. No Accessibility permission: nothing is posted to the system.
+        private var syntheticMouse: DispatchSourceTimer?, syntheticHz = 0, syntheticAngle = 0.0, syntheticCentre = CGPoint.zero
+        private var syntheticUntil = 0.0
+        private let syntheticWarper = CursorWarper(minInterval: 1.0 / 120)
+        private func applySyntheticMouse() {
+            let d = UserDefaults.standard
+            // A run that is over, or a switch set outside control mode (it would start with the next control mode).
+            if syntheticHz > 0 ? CACurrentMediaTime() >= syntheticUntil : keyboardMonitor == nil && d.object(forKey: "debug.localMouseHz") != nil {
+                d.removeObject(forKey: "debug.localMouseHz")
+            }
+            let hz = keyboardMonitor != nil ? min(2000, max(0, d.integer(forKey: "debug.localMouseHz"))) : 0
+            guard hz != syntheticHz else { return }
+            syntheticHz = hz
+            syntheticMouse?.cancel()
+            syntheticMouse = nil
+            syntheticWarper.cancel()
+            guard hz > 0 else { return }
+            syntheticCentre = window.mouseLocationOutsideOfEventStream
+            syntheticUntil = CACurrentMediaTime() + 8
+            let direct = d.bool(forKey: "debug.localMouseDirect")
+            let warp = d.object(forKey: "debug.localMouseWarp") as? Bool ?? true
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            timer.schedule(deadline: .now(), repeating: 1.0 / Double(hz), leeway: .nanoseconds(0))
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.syntheticMouseTick(direct: direct, warp: warp) }
+            }
+            syntheticMouse = timer
+            timer.resume()
+        }
+        private func syntheticMouseTick(direct: Bool, warp: Bool) {
+            guard syntheticHz > 0, let view = window.contentView as? PanelMetalView else { return }
+            if CACurrentMediaTime() >= syntheticUntil { applySyntheticMouse(); return }
+            syntheticAngle += 2 * Double.pi * 1.5 / Double(syntheticHz)
+            let at = CGPoint(x: syntheticCentre.x + 120 * CGFloat(cos(syntheticAngle)),
+                             y: syntheticCentre.y + 120 * CGFloat(sin(syntheticAngle)))
+            guard let event = NSEvent.mouseEvent(with: .mouseMoved, location: at, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 clickCount: 0, pressure: 0) else { return }
+            if direct { view.mouseMoved(with: event) } else { NSApp.postEvent(event, atStart: false) }
+            if warp, let primary = NSScreen.screens.first {
+                let onScreen = window.convertPoint(toScreen: at)
+                syntheticWarper.warp(to: CGPoint(x: onScreen.x, y: primary.frame.maxY - onScreen.y))
+            }
         }
         /// Statistics overlay: 0 off, 1 frame rate and delay, 2 with the stages. Lives in the `hud` default, read
         /// every second (`defaults write <app> hud -int 2` works on a running display); the I key steps through
@@ -768,6 +1185,8 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         /// A new channel (live depth switch) numbers its frames from the start again.
         func channelChanged() {
             meter.reset()
+            fpsMeter.reset()
+            displayedHUDFPS = nil
             surface.resetPresenter()
         }
         func showHUD() {
@@ -777,12 +1196,32 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             hud.show(mode == 0 ? [] : (mode == 1 ? Array(hudLines.prefix(1)) : hudLines), format: view.colorPixelFormat,
                      scale: window.backingScaleFactor)
         }
+        private func updateHUDRate() {
+            let mode = Self.hudMode
+            guard mode > 0, !hudLines.isEmpty else { return }
+            let fps = fpsMeter.fps(at: CACurrentMediaTime())
+            let rounded = Int(fps.rounded())
+            guard rounded != displayedHUDFPS else { return }
+            displayedHUDFPS = rounded
+            let headline = hudLines[0]
+            guard !headline.spans.isEmpty else { return }
+            var spans = headline.spans
+            let oldTone = spans[0].tone
+            let tone: RetinaHUD.Tone = rounded == 0 ? .plain : (oldTone == .plain && rounded >= 55 ? .good : oldTone)
+            spans[0] = RetinaHUD.Span("\(rounded) fps", tone)
+            hudLines[0] = RetinaHUD.Line(spans, large: headline.large)
+            showHUD()
+        }
         /// The overlay's text for the second that just ended; returns what the log line says about whole delays.
-        private func updateOverlay(elapsed: Double, format: String) -> String {
+        private func updateOverlay(elapsed: Double, skipped: Int, resolution: String, format: String) -> String {
             var content = RetinaHUDContent()
             content.elapsed = elapsed
             content.received = received
             content.shown = count
+            content.viewerDrops = skipped
+            content.resolution = resolution
+            let liveFPS = fpsMeter.fps(at: CACurrentMediaTime())
+            if count > 0 || liveFPS > 0 { content.displayFPS = liveFPS }
             content.payload = payload
             content.route = route
             content.format = format
@@ -797,6 +1236,8 @@ final class FrameSurface: NSObject, MTKViewDelegate {
                 content.showMs.append((shown - sample.timing.decoded) * 1000)
             }
             hudLines = content.lines { key, values in String(format: NSLocalizedString(key, comment: ""), arguments: values) }
+            let shownFPS = (count > 0 || liveFPS > 0) ? liveFPS : (Double(count) / max(0.001, elapsed))
+            displayedHUDFPS = Int(shownFPS.rounded())
             showHUD()
             return content.logSuffix
         }
@@ -805,7 +1246,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         var cursorUpdates = 0
         static func log(_ line: String) { DisplayLog.write(line) }
         static var target: NSScreen? { NSApp.keyWindow?.screen ?? NSScreen.main }
-        static func supportsRGB10(on screen: NSScreen?) -> Bool {
+        static func supportsRGB10Rendering(on screen: NSScreen?) -> Bool {
             let id = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
             guard let device = id.flatMap(CGDirectDisplayCopyCurrentMetalDevice) ?? MTLCreateSystemDefaultDevice() else { return false }
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgr10a2Unorm, width: 16, height: 16, mipmapped: false)
@@ -821,10 +1262,22 @@ final class FrameSurface: NSObject, MTKViewDelegate {
         private func hint(_ key: String) {
             hideHint?.cancel()
             controlHint.stringValue = NSLocalizedString(key, comment: "")
+            attachHint()
             controlHint.isHidden = false
-            let hide = DispatchWorkItem { [weak self] in self?.controlHint.isHidden = true }
+            let hide = DispatchWorkItem { [weak self] in self?.dismissHint() }
             hideHint = hide
             DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: hide)
+        }
+        /// The hint is in the view only while it shows (`pointer.detachOverlays`), as the pointer layer is.
+        private func attachHint() {
+            guard controlHint.superview == nil, let view = window.contentView else { return }
+            view.addSubview(controlHint)
+            NSLayoutConstraint.activate([controlHint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+                controlHint.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
+        }
+        private func dismissHint() {
+            controlHint.isHidden = true
+            if FrameSurface.detachOverlays { controlHint.removeFromSuperview() }
         }
         private func startControl(activationKey: UInt16) {
             guard let view = window.contentView as? PanelMetalView, keyboardMonitor == nil else { return }
@@ -847,22 +1300,62 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             hint("retina.input.active")
             updateHardwarePointer()
         }
+        /// Seconds since the iMac's own keyboard or mouse last produced an event of any kind (hardware events
+        /// only: the warps here generate none).
+        private static func secondsSinceLocalInput() -> Double {
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
+        }
+        /// The hardware pointer runs while this panel is key in the active app, with the iMac's mouse detached.
+        /// When the panel loses the keyboard without anyone having touched the iMac (another app came forward by
+        /// itself, the app was started in the background), the pointer stays on the hardware cursor instead of
+        /// dropping to the layer (`pointer.holdHardware`), for as long as the panel is the visible picture and the
+        /// iMac's own mouse and keyboard stay untouched. The mouse is attached again at once in that state, as it
+        /// always was without the keyboard, so the first local input (which is also what a Command-Tab is: input
+        /// within the second before the loss) ends the hold, and the iMac is the user's as before.
         private func updateHardwarePointer(closing: Bool = false) {
-            let active = !closing && hardwarePointer && keyboardMonitor == nil && window.isKeyWindow && NSApp.isActive
-            guard active != hardwareActive || closing else { return }
+            let focused = window.isKeyWindow && NSApp.isActive
+            let wanted = !closing && hardwarePointer && keyboardMonitor == nil
+            var active = wanted && focused
+            if focused {
+                unfocusedSince = nil
+                holdBroken = false
+            } else if wanted, FrameSurface.holdHardware {
+                let now = CACurrentMediaTime(), idle = Self.secondsSinceLocalInput()
+                if let since = unfocusedSince {
+                    if idle < now - since { holdBroken = true }
+                } else {
+                    unfocusedSince = now
+                    if idle < 1 { holdBroken = true }
+                }
+                active = !holdBroken && window.isVisible && window.isOnActiveSpace && window.occlusionState.contains(.visible)
+            }
+            guard active != hardwareActive || (active && focused) != hardwareFocused || closing else { return }
+            let started = active && !hardwareActive
             hardwareActive = active
+            hardwareFocused = active && focused
             let view = window.contentView as? PanelMetalView
             view?.hardware = active
             if active {
                 // Disassociate first so local mouse motion cannot race the host warp; AppKit cursor rects do not
                 // refresh while disassociated, so push the current host shape directly.
-                CGAssociateMouseAndMouseCursorPosition(0)
-                view?.shape.set()
-                surface.hardwarePointer = true
+                CGAssociateMouseAndMouseCursorPosition(focused ? 0 : 1)
+                if focused { view?.shape.set() }
+                if started { surface.hardwarePointer = true }
             } else {
                 surface.hardwarePointer = false
                 CGAssociateMouseAndMouseCursorPosition(1)
             }
+        }
+        /// Every quarter second without the keyboard: end the hold once the iMac's own input was touched, start it
+        /// again when the panel is back in view, and ask for the keyboard back (`pointer.reclaimFocus`).
+        private func tendHold() {
+            guard hardwarePointer, FrameSurface.holdHardware, keyboardMonitor == nil, !hardwareFocused, !holdBroken else { return }
+            updateHardwarePointer()
+            guard Self.reclaimFocus, NSApp.isActive, hardwareActive, !hardwareFocused, let since = unfocusedSince else { return }
+            let now = CACurrentMediaTime()
+            guard now - since >= 0.25, now - lastReclaim >= 2 else { return }
+            lastReclaim = now
+            window.makeKeyAndOrderFront(nil)
         }
         private func releaseControl() {
             guard let keyboardMonitor else { return }
@@ -874,6 +1367,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             inputSender?(.desktopInput(enabled: false))
             hint("retina.input.released")
             updateHardwarePointer()
+            applySyntheticMouse()
         }
         /// Metal device and command queue for the picture on `screen` (shared by the panel and a GPU decoder).
         static func metal(for screen: NSScreen?) -> (device: MTLDevice, queue: MTLCommandQueue)? {
@@ -897,6 +1391,9 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             view.send = send
             inputSender = send
             surface.cursorUpdated = { [weak self, weak view] cursor in
+                // Only while the mouse is disassociated: there AppKit does not consult cursor rects, and every
+                // hardware-state change rebuilds them from the latest shape (`hardware`'s didSet).
+                view?.setsShapeDirectly = self?.hardwareFocused == true
                 view?.shape = cursor
                 // AppKit cursor rects do not update while the mouse is disassociated.
                 if self?.hardwareActive == true { cursor.set() }
@@ -910,13 +1407,24 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             ]
             for (center, name) in lossEvents {
                 let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.releaseControl() }
+                    MainActor.assumeIsolated {
+                        // Another login session took the screen, or it went to sleep: no hold across that.
+                        if center !== NotificationCenter.default, let self, !self.hardwareFocused {
+                            self.holdBroken = true
+                            self.updateHardwarePointer()
+                        }
+                        self?.releaseControl()
+                    }
                 }
                 activeObservers.append((center, observer))
             }
             surface.preferredMetal = metal
             surface.attach(view)
-            surface.onPresented = { [weak self] in self?.count += 1; self?.onPresented?() }
+            surface.onPresented = { [weak self] in
+                self?.count += 1
+                self?.fpsMeter.record(at: CACurrentMediaTime())
+                self?.onPresented?()
+            }
             surface.onTiming = { [weak self] sample in
                 self?.samples.append(sample)
                 if let shown = sample.presented {
@@ -933,9 +1441,7 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             controlHint.drawsBackground = true
             controlHint.translatesAutoresizingMaskIntoConstraints = false
             controlHint.isHidden = true
-            view.addSubview(controlHint)
-            NSLayoutConstraint.activate([controlHint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-                controlHint.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
+            if !FrameSurface.detachOverlays { attachHint() }
             window.info = { [weak self] in
                 Self.hudMode = (Self.hudMode + 1) % 3
                 self?.showHUD()
@@ -944,7 +1450,14 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateInfo() }
             }
+            hudTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.updateHUDRate()
+                    self?.tendHold()
+                }
+            }
             window.makeKeyAndOrderFront(nil)
+            if Self.activateOnOpen { NSApp.activate(ignoringOtherApps: true) }
             if hardwarePointer {
                 let center = NotificationCenter.default
                 for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
@@ -961,9 +1474,13 @@ final class FrameSurface: NSObject, MTKViewDelegate {
             releaseControl()
             updateHardwarePointer(closing: true)
             hideHint?.cancel()
+            syntheticMouse?.cancel()
+            syntheticMouse = nil
+            syntheticWarper.cancel()
             for (center, observer) in activeObservers { center.removeObserver(observer) }
             activeObservers.removeAll()
             timer?.invalidate()
+            hudTimer?.invalidate()
             window.escape = nil
             window.info = nil
             window.close()

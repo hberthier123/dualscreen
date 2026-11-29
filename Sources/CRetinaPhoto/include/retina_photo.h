@@ -22,7 +22,7 @@
 // the table of codes; the `_ranked` decoders turn them back into 10-bit pixels.
 // Pixel pointers may be unaligned. A strip is handled in pieces (pixels [first, first + count) in row order, `count`
 // a multiple of RETINA_PHOTO_BLOCK) so a piece stays in cache from the wire bytes to the finished pixels.
-enum { RETINA_PHOTO_BLOCK = 2048 };
+enum { RETINA_PHOTO_BLOCK = 2048, RETINA_PHOTO_GROUP_PIXELS = 128 };
 
 /// Pixels [first, first + count) of `strip` (rows of `width`) -> coded residual at `out`. Returns the bytes written,
 /// 0 when they would not fit in `capacity` (the caller stores the piece with `retina_photo_forward`), or a negative
@@ -67,6 +67,14 @@ int retina_photo_inverse_ranked(const void *in, void *strip, size_t width, size_
 /// pixels 32g ... 32g + 31 of the block, pixel 32g + j at bit j. Returns the words written, or a negative error.
 long retina_photo_planes(const void *in, size_t size, size_t count, int coded, void *planes, uint32_t base, uint32_t *table);
 
+/// GPU photo staging. Each table entry is [word offset from region start, present-plane mask].
+/// `blocks` takes two words per 2048-pixel block; `groups` takes two per 128 pixels. Starting at
+/// `planes`, each group contributes four words for every set bit in its mask. `planes` needs room
+/// for `count` words. Returns the words actually written, or a negative error for malformed input.
+long retina_photo_grouped_planes(const void *input, size_t size, size_t count, int coded,
+                                uint32_t *planes, uint32_t base, uint32_t *blocks, uint32_t *groups);
+
+
 /// Sample by field, for choosing the green bits: coded sizes of `count` pixels (a multiple of 64, at most
 /// RETINA_PHOTO_BLOCK) of one row given the row above, for `layout` 1 (also rank words) or 2: sizes[0...2] = fields
 /// 0, 1, 2 as they are, sizes[3] = field 0 with green folded in, sizes[4] = field 2 with green folded in, sizes[5] =
@@ -82,6 +90,14 @@ int retina_photo_sample_fields(const void *row, const void *above, size_t count,
 /// where this takes 1 (M4 Pro, one core).
 uint64_t retina_tiles_equal(const void *a, size_t pitch, const void *const *b_rows, ptrdiff_t b_offset, size_t rows,
                             size_t tile, uint64_t candidates);
+
+/// Encode `blocks` blocks of `RETINA_PHOTO_BLOCK` zigzagged 32-bit motion residual words using bitshuffle + `code_planes`.
+/// Returns bytes written, `0` when they would not fit in `capacity`, or a negative error.
+long retina_motion_planes_encode(const uint32_t *zig_words, void *out, size_t capacity, size_t blocks);
+
+/// Decode `blocks` blocks encoded by `retina_motion_planes_encode` into `blocks * RETINA_PHOTO_BLOCK` zigzagged 32-bit
+/// residual words. Returns `0` on success, or a negative error.
+long retina_motion_planes_decode(const void *in, size_t size, uint32_t *zig_words, size_t blocks);
 
 // Work interval (retina_interval.c). A frame's encode is a few milliseconds of work sixty times a second, and
 // macOS sizes a core's speed by how busy its threads have been: threads that sleep most of the time are run slowly,

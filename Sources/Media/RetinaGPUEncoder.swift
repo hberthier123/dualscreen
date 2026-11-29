@@ -27,9 +27,14 @@
             var dirtyFlatCount: UInt32
             var dirtyCrispYCount: UInt32
             var dirtySharpFlatChroma: UInt32
+            /// In the dirty tiles: row segments of one tile (128 px) that hold five or more narrow strokes.
             var dirtyHasNarrowStrokes: UInt32
             var fpLo: UInt32
             var fpHi: UInt32
+            /// In the dirty tiles: sharp chroma edges among pixels that did not change (coloured UI at rest beside
+            /// whatever is moving).
+            var dirtyStaticChroma: UInt32
+            var reserved: UInt32
         }
         struct CacheMeta {
             var valid: UInt32
@@ -121,8 +126,15 @@
             var guess1Y: Int32 = 0
             var guess2X: Int32 = 0
             var guess2Y: Int32 = 0
-            var pad0: UInt32 = 0
-            var pad1: UInt32 = 0
+            var dirtyHintLo: UInt32 = 0xFFFF_FFFF
+            var dirtyHintHi: UInt32 = 0x0000_1FFF
+            var motionV2: UInt32 = 0
+            /// Strips that have changed like a video for `RetinaEncoder.videoFrames` frames (see `dirty_text_or_ui`).
+            var sustainedLo: UInt32 = 0
+            var sustainedHi: UInt32 = 0
+            /// Forced strips that must not go out as chroma: the display holds them as chroma and they are at rest.
+            var exactLo: UInt32 = 0
+            var exactHi: UInt32 = 0
         }
 
         // Indirect dispatch argument buffer byte offsets (each slot = 16 bytes: {x, y, z, pad}).
@@ -135,6 +147,7 @@
         private static let indCompact      = 6 * 16
         private static let indPackWire     = 7 * 16
         private static let indClassify     = 8 * 16
+        private static let indMotionV2     = 9 * 16
 
         static let maxBlocksPerStrip = 160
         static let blockStride = 8208  // >= 8 + 32 * 256 (8200), 16-byte aligned
@@ -144,6 +157,8 @@
 
         let device: MTLDevice
         private let queue: MTLCommandQueue
+        private let iosurfaceFencePSO: MTLComputePipelineState
+        private let keepalivePSO: MTLComputePipelineState
         private let diffTilesPSO: MTLComputePipelineState
         private let diffTilesVec4PSO: MTLComputePipelineState?
         private let fingerprintPSO: MTLComputePipelineState
@@ -155,6 +170,7 @@
         private let classifyPSO: MTLComputePipelineState
         private let routeStripsPSO: MTLComputePipelineState
         private let motionPackPSO: MTLComputePipelineState
+        private let motionV2BlocksPSO: MTLComputePipelineState
         private let refCopyPSO: MTLComputePipelineState
         private let rankHistPSO: MTLComputePipelineState
         private let photoEncodePSO: MTLComputePipelineState
@@ -168,6 +184,7 @@
 
         private let stripInfoBuf: MTLBuffer
         private let cacheMetaBuf: MTLBuffer
+        private let cacheRowFPBuf: MTLBuffer
         private let reuseSlotsBuf: MTLBuffer
         private let skipMotionBuf: MTLBuffer
         private let votesBuf: MTLBuffer
@@ -187,14 +204,249 @@
         private let wirePlanBuf: MTLBuffer
         private let dummyBuf: MTLBuffer
 
+        private var residencyStorage: AnyObject?
+        private var metal4Storage: AnyObject?
+        private struct BoundWire { let buffer: MTLBuffer; let residencySet: AnyObject? }
+        private var boundWireBuffers = [BoundWire]()
         private var refBuffers = [UnsafeMutableRawPointer: MTLBuffer]()
         private var cacheBufferPtr: UnsafeMutableRawPointer?
         private var cacheStorageBuf: MTLBuffer?
         private var syncedCacheVersion: UInt64 = .max
-        private struct BoundTex { let texture: MTLTexture; let texture4: MTLTexture?; var lastRun: Int }
+        private struct BoundTex { let texture: MTLTexture; let texture4: MTLTexture; let residencySet: AnyObject?; var lastRun: Int }
         private var textures = [IOSurfaceID: BoundTex]()
         private var runs = 0
         private(set) var lastWasCold = true
+        /// True when this encoder runs on a native Metal 4 command queue (`MTL4CommandQueue` + explicit residency).
+        var usesMetal4: Bool { metal4Storage != nil }
+
+        @available(macOS 15.0, *)
+        private final class ResidencyTracker {
+            let set: MTLResidencySet
+            private var tracked = Set<ObjectIdentifier>()
+            private var dirty = false
+
+            init?(device: MTLDevice) {
+                let desc = MTLResidencySetDescriptor()
+                desc.label = "DualScreen.RetinaGPUEncoder.Core"
+                desc.initialCapacity = 48
+                guard let set = try? device.makeResidencySet(descriptor: desc) else { return nil }
+                self.set = set
+            }
+
+            static func makeOneShot(device: MTLDevice, label: String, allocations: [MTLAllocation]) -> MTLResidencySet? {
+                let desc = MTLResidencySetDescriptor()
+                desc.label = label
+                desc.initialCapacity = max(2, allocations.count)
+                guard let set = try? device.makeResidencySet(descriptor: desc) else { return nil }
+                for a in allocations { set.addAllocation(a) }
+                set.commit()
+                return set
+            }
+
+            static func releaseOneShot(_ obj: AnyObject?) {
+                guard let set = obj as? MTLResidencySet else { return }
+                set.removeAllAllocations()
+                set.commit()
+            }
+
+            func add(_ allocation: MTLAllocation) {
+                if tracked.insert(ObjectIdentifier(allocation as AnyObject)).inserted {
+                    set.addAllocation(allocation)
+                    dirty = true
+                }
+            }
+
+            func remove(_ allocation: MTLAllocation) {
+                if tracked.remove(ObjectIdentifier(allocation as AnyObject)) != nil {
+                    set.removeAllocation(allocation)
+                    dirty = true
+                }
+            }
+
+            func commitIfNeeded() {
+                guard dirty else { return }
+                set.commit()
+                dirty = false
+            }
+
+            func attach(to queue: MTLCommandQueue) {
+                commitIfNeeded()
+                set.requestResidency()
+                queue.addResidencySet(set)
+            }
+
+            func detach(from queue: MTLCommandQueue) {
+                queue.removeResidencySet(set)
+                tracked.removeAll()
+                set.removeAllAllocations()
+                set.commit()
+                set.endResidency()
+                dirty = false
+            }
+
+            #if compiler(>=6.2)
+            @available(macOS 26.0, *)
+            func attach(to queue: MTL4CommandQueue) {
+                commitIfNeeded()
+                set.requestResidency()
+                queue.addResidencySet(set)
+            }
+
+            @available(macOS 26.0, *)
+            func detach(from queue: MTL4CommandQueue) {
+                queue.removeResidencySet(set)
+                tracked.removeAll()
+                set.removeAllAllocations()
+                set.commit()
+                set.endResidency()
+                dirty = false
+            }
+            #endif
+        }
+
+        #if compiler(>=6.2)
+        @available(macOS 26.0, *)
+        private final class Metal4State: @unchecked Sendable {
+            let queue: MTL4CommandQueue
+            let allocator: MTL4CommandAllocator
+            let commandBuffer: MTL4CommandBuffer
+            let argTable: MTL4ArgumentTable
+            let paramsBuf: MTLBuffer
+            let bridgeEvent: MTLSharedEvent
+            var bridgeCounter: UInt64 = 0
+            var lastCommitFailed = false
+
+            init?(device: MTLDevice) {
+                guard device.supportsFamily(.metal4) else { return nil }
+                let qDesc = MTL4CommandQueueDescriptor()
+                qDesc.label = "DualScreen.RetinaGPUEncoder.M4"
+                // Leave `feedbackQueue` nil so Metal owns its internal serial feedback queue (the SDK header
+                // declares `feedbackQueue` as `assign` while the ObjC implementation releases it on teardown).
+                let atDesc = MTL4ArgumentTableDescriptor()
+                atDesc.label = "DualScreen.RetinaGPUEncoder.Args"
+                atDesc.maxBufferBindCount = 14
+                atDesc.maxTextureBindCount = 1
+                guard let queue = try? device.makeMTL4CommandQueue(descriptor: qDesc),
+                      let allocator = device.makeCommandAllocator(),
+                      let commandBuffer = device.makeCommandBuffer(),
+                      let argTable = try? device.makeArgumentTable(descriptor: atDesc),
+                      let paramsBuf = device.makeBuffer(length: max(256, MemoryLayout<FrameParams>.stride),
+                                                        options: .storageModeShared),
+                      let bridgeEvent = device.makeSharedEvent()
+                else { return nil }
+                self.queue = queue
+                retinaApplyGPUPriority(queue as AnyObject)
+                self.allocator = allocator
+                self.commandBuffer = commandBuffer
+                self.argTable = argTable
+                self.paramsBuf = paramsBuf
+                self.bridgeEvent = bridgeEvent
+            }
+
+            /// Deterministic 64-bit FNV-1a hash of the Metal source for keying the on-disk MTL4Archive binary cache.
+            private static func sourceHash(_ text: String) -> String {
+                var h: UInt64 = 0xcbf2_9ce4_8422_2325
+                for b in text.utf8 {
+                    h ^= UInt64(b)
+                    h &*= 0x0000_0100_0000_01b3
+                }
+                return String(format: "%016llx", h)
+            }
+
+            private static func archiveURL(device: MTLDevice, source: String) -> URL? {
+                guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+                    return nil
+                }
+                let cleanName = device.name.map { ($0.isLetter || $0.isNumber) ? $0 : "_" }
+                let dir = caches.appendingPathComponent("DualScreen", isDirectory: true)
+                return dir.appendingPathComponent("metal4-v1-\(sourceHash(source))-\(String(cleanName)).mtlarc")
+            }
+
+            struct KernelSpec {
+                let name: String
+                let tg: MTLSize
+                let simdCoop: Bool
+            }
+
+            /// Compiles all compute pipelines via native `MTL4Compiler` + `MTL4ComputePipelineDescriptor` with exact
+            /// threadgroup dimensions, macOS 27 `contentionRelief = .none` / `forwardProgressUsage`, and on-disk
+            /// `MTL4Archive` binary caching so warm session startups skip shader compilation.
+            static func compilePipelines(device: MTLDevice, source: String, specs: [KernelSpec]) -> [String: MTLComputePipelineState]? {
+                let url = archiveURL(device: device, source: source)
+                let cachedArchive: MTL4Archive? = url.flatMap { try? device.makeArchive(url: $0) }
+
+                let cDesc = MTL4CompilerDescriptor()
+                cDesc.label = "DualScreen.RetinaGPUEncoder.M4Compiler"
+                var serializer: MTL4PipelineDataSetSerializer?
+                if cachedArchive == nil, url != nil {
+                    let sDesc = MTL4PipelineDataSetSerializerDescriptor()
+                    sDesc.configuration = .captureBinaries
+                    if let s = try? device.makePipelineDataSetSerializer(descriptor: sDesc) {
+                        cDesc.pipelineDataSetSerializer = s
+                        serializer = s
+                    }
+                }
+                guard let compiler = try? device.makeCompiler(descriptor: cDesc) else { return nil }
+                let libDesc = MTL4LibraryDescriptor()
+                libDesc.source = source
+                libDesc.name = "DualScreenRetinaM4"
+                guard let library = try? compiler.makeLibrary(descriptor: libDesc) else { return nil }
+
+                var taskOpts: MTL4CompilerTaskOptions?
+                if let cachedArchive {
+                    let opts = MTL4CompilerTaskOptions()
+                    opts.lookupArchives = [cachedArchive]
+                    taskOpts = opts
+                }
+
+                let pOpts = MTL4PipelineOptions()
+                pOpts.shaderValidation = .disabled
+                pOpts.shaderReflection = []
+
+                var out = [String: MTLComputePipelineState](minimumCapacity: specs.count)
+                for spec in specs {
+                    let fnDesc = MTL4LibraryFunctionDescriptor()
+                    fnDesc.library = library
+                    fnDesc.name = spec.name
+                    let pd = MTL4ComputePipelineDescriptor()
+                    pd.label = spec.name
+                    pd.computeFunctionDescriptor = fnDesc
+                    pd.options = pOpts
+                    let totalThreads = spec.tg.width * spec.tg.height * spec.tg.depth
+                    pd.maxTotalThreadsPerThreadgroup = totalThreads
+                    pd.requiredThreadsPerThreadgroup = spec.tg
+                    pd.threadGroupSizeIsMultipleOfThreadExecutionWidth = (totalThreads % 32 == 0)
+                    if #available(macOS 27.0, *) {
+                        // Allow macOS 27's GPU scheduler to grant contention relief to WindowServer and foreground
+                        // apps so 60 Hz UI compositing does not drop frames while encoding full-5K movement.
+                        pd.contentionRelief = .automatic
+                        if spec.simdCoop {
+                            pd.forwardProgressUsage = .simdGroupParallel
+                        }
+                    }
+                    guard let pso = try? compiler.makeComputePipelineState(descriptor: pd, compilerTaskOptions: taskOpts) else {
+                        return nil
+                    }
+                    out[spec.name] = pso
+                }
+
+                if let serializer, let url {
+                    DispatchQueue.global(qos: .utility).async {
+                        let fm = FileManager.default
+                        let dir = url.deletingLastPathComponent()
+                        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString).mtlarc")
+                        if (try? serializer.serializeAsArchiveAndFlush(url: tmp)) != nil {
+                            _ = try? fm.replaceItemAt(url, withItemAt: tmp)
+                        } else {
+                            try? fm.removeItem(at: tmp)
+                        }
+                    }
+                }
+                return out
+            }
+        }
+        #endif
 
         private static let metalSource = """
             #include <metal_stdlib>
@@ -231,6 +483,8 @@
                 atomic_uint dirtyHasNarrowStrokes;
                 uint fpLo;
                 uint fpHi;
+                atomic_uint dirtyStaticChroma;
+                uint reserved;
             };
             struct StripInfoRO {
                 uint rawChanged;
@@ -247,6 +501,8 @@
                 uint dirtyHasNarrowStrokes;
                 uint fpLo;
                 uint fpHi;
+                uint dirtyStaticChroma;
+                uint reserved;
             };
             struct CacheMeta { uint valid; uint fpLo; uint fpHi; uint pad; };
             struct MotionVote { int dx; int dy; };
@@ -274,6 +530,7 @@
                 uint photoStrips[45];
                 uint chromaStrips[45];
                 uint compactStrips[45];
+                uint motionV2Strips[45];
             };
             struct WirePackPlan {
                 uint packed;
@@ -315,8 +572,13 @@
                 int guess1Y;
                 int guess2X;
                 int guess2Y;
-                uint pad0;
-                uint pad1;
+                uint dirtyHintLo;
+                uint dirtyHintHi;
+                uint motionV2;
+                uint sustainedLo;
+                uint sustainedHi;
+                uint exactLo;
+                uint exactHi;
             };
 
             static inline bool bit45(uint lo, uint hi, uint s) {
@@ -511,6 +773,25 @@
             }
 
             // =========================================================================
+            // 0. 1-Thread GPU IOSurface Fence Bridge (acquires implicit kernel IOSurface fence on Metal 3
+            //    queue and signals MTLSharedEvent for Metal 4 with zero CPU IOSurfaceLock stall!)
+            // =========================================================================
+            kernel void enc_iosurface_fence_noop(
+                texture2d<uint, access::read> cur [[texture(0)]],
+                device uint *scratch [[buffer(0)]],
+                uint tid [[thread_position_in_grid]]
+            ) {
+                if (tid == 0u) scratch[0] = cur.read(uint2(0u, 0u)).r;
+            }
+
+            kernel void enc_keepalive(
+                device uint *scratch [[buffer(0)]],
+                uint tid [[thread_position_in_grid]]
+            ) {
+                if (tid == 0u) scratch[0] = 1u;
+            }
+
+            // =========================================================================
             // 1. Ultra-fast Tile-Early-Exit Diff + exact 1800-tile equality (+ forced refresh mask)
             // Grid: (40, 45, 1) TGs (1 SIMD group of 32 lanes per 128x64 tile).
             // Exits on the first differing row -> up to 64x less DRAM traffic on scrolling & video!
@@ -526,6 +807,8 @@
                 uint tileCol = tgid.x;
                 uint s = tgid.y;
                 if (tileCol >= TILES || s >= STRIPS) return;
+                bool forced = bit45(params.forceLo, params.forceHi, s);
+                if (params.hasPrev != 0u && !forced && !bit45(params.dirtyHintLo, params.dirtyHintHi, s)) return;
 
                 bool anyDiff = false;
                 if (params.hasPrev == 0u) {
@@ -545,7 +828,6 @@
                     }
                 }
                 if (lane == 0u) {
-                    bool forced = bit45(params.forceLo, params.forceHi, s);
                     if (anyDiff || forced) {
                         if (anyDiff) atomic_store_explicit(&info[s].rawChanged, 1u, memory_order_relaxed);
                         atomic_store_explicit(&info[s].changed, 1u, memory_order_relaxed);
@@ -570,6 +852,8 @@
                 uint tileCol = tgid.x;
                 uint s = tgid.y;
                 if (tileCol >= TILES || s >= STRIPS) return;
+                bool forced = bit45(params.forceLo, params.forceHi, s);
+                if (params.hasPrev != 0u && !forced && !bit45(params.dirtyHintLo, params.dirtyHintHi, s)) return;
 
                 bool anyDiff = false;
                 if (params.hasPrev == 0u) {
@@ -587,7 +871,6 @@
                     }
                 }
                 if (lane == 0u) {
-                    bool forced = bit45(params.forceLo, params.forceHi, s);
                     if (anyDiff || forced) {
                         if (anyDiff) atomic_store_explicit(&info[s].rawChanged, 1u, memory_order_relaxed);
                         atomic_store_explicit(&info[s].changed, 1u, memory_order_relaxed);
@@ -641,6 +924,22 @@
             // =========================================================================
             // 3. GPU Strip-Cache REUSE exact match (45 TGs x 128 threads)
             // =========================================================================
+            // 3. Deterministic 32-bit Row Fingerprint & GPU Exact / Phase Strip Cache Match
+            // =========================================================================
+            static inline uint enc_row_fp32_tex(texture2d<uint, access::read> cur, uint y) {
+                uint h = 0x811C9DC5u;
+                for (uint k = 0u; k < 64u; k++) {
+                    uint x = k * 80u + ((k * 13u) % 79u);
+                    h ^= cur.read(uint2(x, y)).r;
+                    h *= 0x9E3779B1u;
+                    h ^= h >> 16u;
+                }
+                h *= 0x85EBCA6Bu;
+                h ^= h >> 13u;
+                h *= 0xC2B2AE35u;
+                return h ^ (h >> 16u);
+            }
+
             kernel void enc_cache_match(
                 texture2d<uint, access::read> cur [[texture(0)]],
                 device const StripInfoRO *info [[buffer(0)]],
@@ -648,6 +947,8 @@
                 device const uint4 *cacheStorage [[buffer(2)]],
                 device int *reuseSlots [[buffer(3)]],
                 constant FrameParams &params [[buffer(4)]],
+                device const uint *cacheRowFP [[buffer(5)]],
+                device MotionPlan *plans [[buffer(6)]],
                 uint s [[threadgroup_position_in_grid]],
                 uint tid [[thread_index_in_threadgroup]]
             ) {
@@ -673,42 +974,182 @@
                 uint m1 = atomic_load_explicit(&matchMask[1], memory_order_relaxed);
                 uint m2 = atomic_load_explicit(&matchMask[2], memory_order_relaxed);
                 uint m3 = atomic_load_explicit(&matchMask[3], memory_order_relaxed);
-                if ((m0 | m1 | m2 | m3) == 0u) {
+
+                threadgroup atomic_uint mismatch;
+                uint top = s * ROWS;
+                if ((m0 | m1 | m2 | m3) != 0u) {
+                    uint masks[4] = { m0, m1, m2, m3 };
+                    for (uint w = 0u; w < 4u; w++) {
+                        uint bits = masks[w];
+                        while (bits != 0u) {
+                            uint b = ctz(bits);
+                            bits &= bits - 1u;
+                            uint slot = w * 32u + b;
+                            if (tid == 0u) atomic_store_explicit(&mismatch, 0u, memory_order_relaxed);
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                            device const uint4 *slotPtr = cacheStorage + slot * STRIP_UINT4S;
+                            for (uint row = 0u; row < ROWS; row++) {
+                                if (atomic_load_explicit(&mismatch, memory_order_relaxed) != 0u) break;
+                                uint y = top + row;
+                                uint rowOff4 = row * 1280u;
+                                for (uint x4 = tid; x4 < 1280u; x4 += 128u) {
+                                    uint x = x4 * 4u;
+                                    uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
+                                                     cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
+                                    if (any(c4 != slotPtr[rowOff4 + x4])) {
+                                        atomic_store_explicit(&mismatch, 1u, memory_order_relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (atomic_load_explicit(&mismatch, memory_order_relaxed) == 0u) {
+                                if (tid == 0u) reuseSlots[s] = int(slot);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if (params.motionV2 == 0u) {
                     if (tid == 0u) reuseSlots[s] = -1;
                     return;
                 }
 
-                threadgroup atomic_uint mismatch;
-                uint top = s * ROWS;
-                uint masks[4] = { m0, m1, m2, m3 };
-                for (uint w = 0u; w < 4u; w++) {
-                    uint bits = masks[w];
+                // Tag 11 two-slot vertical phase reuse across cached strips (`rA in 1..<64`).
+                threadgroup uint curRowFP[64];
+                threadgroup atomic_uint tgHaveALo, tgHaveAHi, tgHaveBLo, tgHaveBHi;
+                if (tid < ROWS) curRowFP[tid] = enc_row_fp32_tex(cur, top + tid);
+                if (tid == 0u) {
+                    atomic_store_explicit(&tgHaveALo, 0u, memory_order_relaxed);
+                    atomic_store_explicit(&tgHaveAHi, 0u, memory_order_relaxed);
+                    atomic_store_explicit(&tgHaveBLo, 0u, memory_order_relaxed);
+                    atomic_store_explicit(&tgHaveBHi, 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint myALo = 0u, myAHi = 0u, myBLo = 0u, myBHi = 0u;
+                bool slotValid = (tid < params.cacheCount && cacheMeta[tid].valid != 0u);
+                if (slotValid) {
+                    device const uint *slotFPs = cacheRowFP + tid * ROWS;
+                    uint fp0 = curRowFP[0], fpEnd = curRowFP[63];
+                    for (uint kA = 1u; kA < ROWS; kA++) {
+                        uint rA = ROWS - kA;
+                        if (slotFPs[kA] == fp0 && slotFPs[63u] == curRowFP[rA - 1u]) {
+                            if (rA < 32u) myALo |= (1u << rA); else myAHi |= (1u << (rA - 32u));
+                        }
+                        uint kB = ROWS - rA - 1u;
+                        if (slotFPs[kB] == fpEnd && slotFPs[0] == curRowFP[rA]) {
+                            if (rA < 32u) myBLo |= (1u << rA); else myBHi |= (1u << (rA - 32u));
+                        }
+                    }
+                    if (myALo != 0u) atomic_fetch_or_explicit(&tgHaveALo, myALo, memory_order_relaxed);
+                    if (myAHi != 0u) atomic_fetch_or_explicit(&tgHaveAHi, myAHi, memory_order_relaxed);
+                    if (myBLo != 0u) atomic_fetch_or_explicit(&tgHaveBLo, myBLo, memory_order_relaxed);
+                    if (myBHi != 0u) atomic_fetch_or_explicit(&tgHaveBHi, myBHi, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint pairLo = atomic_load_explicit(&tgHaveALo, memory_order_relaxed)
+                            & atomic_load_explicit(&tgHaveBLo, memory_order_relaxed);
+                uint pairHi = atomic_load_explicit(&tgHaveAHi, memory_order_relaxed)
+                            & atomic_load_explicit(&tgHaveBHi, memory_order_relaxed);
+                if ((pairLo | pairHi) == 0u) {
+                    if (tid == 0u) reuseSlots[s] = -1;
+                    return;
+                }
+
+                threadgroup atomic_uint tgMaskB[4];
+                threadgroup uint tgSlotAMasks[4];
+                for (uint halfIdx = 0u; halfIdx < 2u; halfIdx++) {
+                    uint bits = (halfIdx == 0u) ? pairLo : pairHi;
                     while (bits != 0u) {
-                        uint b = ctz(bits);
+                        uint rBit = ctz(bits);
                         bits &= bits - 1u;
-                        uint slot = w * 32u + b;
-                        if (tid == 0u) atomic_store_explicit(&mismatch, 0u, memory_order_relaxed);
+                        uint rA = halfIdx * 32u + rBit;
+                        if (rA < 1u || rA >= ROWS) continue;
+                        if (tid < 4u) {
+                            atomic_store_explicit(&matchMask[tid], 0u, memory_order_relaxed);
+                            atomic_store_explicit(&tgMaskB[tid], 0u, memory_order_relaxed);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        uint maskABit = (rA < 32u) ? (myALo & (1u << rA)) : (myAHi & (1u << (rA - 32u)));
+                        if (slotValid && maskABit != 0u) {
+                            atomic_fetch_or_explicit(&matchMask[tid >> 5u], 1u << (tid & 31u), memory_order_relaxed);
+                        }
+                        uint maskBBit = (rA < 32u) ? (myBLo & (1u << rA)) : (myBHi & (1u << (rA - 32u)));
+                        if (slotValid && maskBBit != 0u) {
+                            atomic_fetch_or_explicit(&tgMaskB[tid >> 5u], 1u << (tid & 31u), memory_order_relaxed);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (tid < 4u) tgSlotAMasks[tid] = atomic_load_explicit(&matchMask[tid], memory_order_relaxed);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                        device const uint4 *slotPtr = cacheStorage + slot * STRIP_UINT4S;
-                        for (uint row = 0u; row < ROWS; row++) {
-                            if (atomic_load_explicit(&mismatch, memory_order_relaxed) != 0u) break;
-                            uint y = top + row;
-                            uint rowOff4 = row * 1280u;
-                            for (uint x4 = tid; x4 < 1280u; x4 += 128u) {
-                                uint x = x4 * 4u;
-                                uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
-                                                 cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
-                                if (any(c4 != slotPtr[rowOff4 + x4])) {
-                                    atomic_store_explicit(&mismatch, 1u, memory_order_relaxed);
+                        int foundA = -1;
+                        for (uint w = 0u; w < 4u && foundA < 0; w++) {
+                            uint sBits = tgSlotAMasks[w];
+                            while (sBits != 0u) {
+                                uint sb = ctz(sBits);
+                                sBits &= sBits - 1u;
+                                uint slotA = w * 32u + sb;
+                                if (tid == 0u) atomic_store_explicit(&mismatch, 0u, memory_order_relaxed);
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                                device const uint4 *ptrA = cacheStorage + slotA * STRIP_UINT4S;
+                                for (uint row = 0u; row < rA; row++) {
+                                    if (atomic_load_explicit(&mismatch, memory_order_relaxed) != 0u) break;
+                                    uint y = top + row;
+                                    uint rowOff4 = (ROWS - rA + row) * 1280u;
+                                    for (uint x4 = tid; x4 < 1280u; x4 += 128u) {
+                                        uint x = x4 * 4u;
+                                        uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
+                                                         cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
+                                        if (any(c4 != ptrA[rowOff4 + x4])) {
+                                            atomic_store_explicit(&mismatch, 1u, memory_order_relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                                if (atomic_load_explicit(&mismatch, memory_order_relaxed) == 0u) {
+                                    foundA = int(slotA);
                                     break;
                                 }
                             }
                         }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (atomic_load_explicit(&mismatch, memory_order_relaxed) == 0u) {
-                            if (tid == 0u) reuseSlots[s] = int(slot);
-                            return;
+                        if (foundA < 0) continue;
+
+                        for (uint w = 0u; w < 4u; w++) {
+                            uint sBits = atomic_load_explicit(&tgMaskB[w], memory_order_relaxed);
+                            while (sBits != 0u) {
+                                uint sb = ctz(sBits);
+                                sBits &= sBits - 1u;
+                                uint slotB = w * 32u + sb;
+                                if (tid == 0u) atomic_store_explicit(&mismatch, 0u, memory_order_relaxed);
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                                device const uint4 *ptrB = cacheStorage + slotB * STRIP_UINT4S;
+                                for (uint row = rA; row < ROWS; row++) {
+                                    if (atomic_load_explicit(&mismatch, memory_order_relaxed) != 0u) break;
+                                    uint y = top + row;
+                                    uint rowOff4 = (row - rA) * 1280u;
+                                    for (uint x4 = tid; x4 < 1280u; x4 += 128u) {
+                                        uint x = x4 * 4u;
+                                        uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
+                                                         cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
+                                        if (any(c4 != ptrB[rowOff4 + x4])) {
+                                            atomic_store_explicit(&mismatch, 1u, memory_order_relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                                if (atomic_load_explicit(&mismatch, memory_order_relaxed) == 0u) {
+                                    if (tid == 0u) {
+                                        reuseSlots[s] = -1;
+                                        plans[s] = { int(rA), 0, uint(foundA), slotB, 0u, 0u, 0u, 11u, 0u, 0u, 0u, 0u };
+                                    }
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -987,6 +1428,68 @@
                 return score > 0;
             }
 
+            static inline bool tile_matches_split(
+                texture2d<uint, access::read> cur,
+                device const uint *shiftSrc,
+                device const uint *statSrc,
+                uint top, uint col, int ox, int oy, uint splitInfo, uint lane
+            ) {
+                int xBase = int(col * 128u);
+                if (xBase + ox < 0 || xBase + ox + 128 > int(W)) return false;
+                bool hasSplit = (splitInfo & 0x80u) != 0u;
+                bool topMoves = (splitInfo & 0x40u) != 0u;
+                uint splitY = splitInfo & 0x3Fu;
+                uint moveStart = !hasSplit ? 0u : (topMoves ? 0u : splitY);
+                uint moveEnd = !hasSplit ? ROWS : (topMoves ? splitY : ROWS);
+                if (int(top) + int(moveStart) + oy < 0 || int(top) + int(moveEnd) + oy > int(H)) return false;
+                uint x = uint(xBase) + lane * 4u;
+                uint sx = uint(xBase + ox) + lane * 4u;
+                for (uint r = 0u; r < ROWS; r++) {
+                    uint y = top + r;
+                    bool moveRow = (r >= moveStart && r < moveEnd);
+                    uint sy = moveRow ? uint(int(y) + oy) : y;
+                    uint basePrev = sy * W + (moveRow ? sx : x);
+                    device const uint *refPtr = moveRow ? shiftSrc : statSrc;
+                    uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
+                                     cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
+                    uint4 p4 = uint4(refPtr[basePrev], refPtr[basePrev + 1u], refPtr[basePrev + 2u], refPtr[basePrev + 3u]);
+                    if (simd_any(any(c4 != p4))) return false;
+                }
+                return true;
+            }
+
+            static inline bool tile_use_offset_rows(
+                texture2d<uint, access::read> cur,
+                device const uint *prev,
+                uint top, uint col, int ox, int oy, uint yStart, uint yEnd, bool d8
+            ) {
+                int left = int(col * 128u);
+                if ((ox == 0 && oy == 0) || left + ox < 0 || left + ox + 128 > int(W)) return false;
+                if (yEnd <= yStart || int(top) + int(yStart) + oy < 0 || int(top) + int(yEnd) + oy > int(H)) return false;
+                int score = 0;
+                uint span = yEnd - yStart;
+                const uint ys[3] = { yStart + span / 5u, yStart + span / 2u, yStart + (span * 4u) / 5u };
+                const uint xs[3] = { 7u, 61u, 119u };
+                for (uint iy = 0u; iy < 3u; iy++) {
+                    uint y = top + ys[iy];
+                    uint sy = uint(int(y) + oy);
+                    for (uint ix = 0u; ix < 3u; ix++) {
+                        uint x = uint(left) + xs[ix];
+                        uint sx = uint(int(x) + ox);
+                        uint p = cur.read(uint2(x, y)).r;
+                        uint old = prev[y * W + x];
+                        uint mov = prev[sy * W + sx];
+                        score += color_err(p, old, d8) - color_err(p, mov, d8);
+                    }
+                }
+                return score > 0;
+            }
+
+            static inline void add_split_cand(threadgroup uint *cands, threadgroup uint &cnt, uint code) {
+                for (uint k = 0u; k < cnt; k++) if (cands[k] == code) return;
+                if (cnt < 12u) cands[cnt++] = code;
+            }
+
             kernel void enc_motion_eval(
                 texture2d<uint, access::read> cur [[texture(0)]],
                 device const uint *prev [[buffer(0)]],
@@ -1003,6 +1506,7 @@
                 uint lane [[thread_index_in_simdgroup]]
             ) {
                 if (s >= STRIPS) return;
+                if (plans[s].route == 11u) return;
                 bool forced = bit45(params.forceLo, params.forceHi, s);
                 if (info[s].changed == 0u || reuseSlots[s] >= 0 || params.hasPrev == 0u
                     || params.motionCopies == 0u || forced) {
@@ -1016,8 +1520,8 @@
                 int vx = votes[s].dx, vy = votes[s].dy;
                 int hx = hintIn[0].hintX, hy = hintIn[0].hintY;
                 bool hasVote = (vx != 0 || vy != 0);
-                bool hasHint = (hx != 0 || hy != 0) && (hx != vx || hy != vy)
-                               && (int(top) + hy >= 0) && (int(top) + hy + int(ROWS) <= int(H));
+                bool hasHintWhole = (hx != 0 || hy != 0) && (hx != vx || hy != vy)
+                                    && (int(top) + hy >= 0) && (int(top) + hy + int(ROWS) <= int(H));
                 bool useDiffSrc = (params.chromaEnabled != 0u && params.qualityMode != 0u);
                 device const uint *shiftSrc = useDiffSrc ? diffSrc : prev;
 
@@ -1037,7 +1541,7 @@
                             else atomic_fetch_or_explicit(&vHi, 1u << (col - 32u), memory_order_relaxed);
                         }
                     }
-                    if (hasHint && tile_matches_shifted(cur, shiftSrc, top, col, hx, hy, lane)) {
+                    if (hasHintWhole && tile_matches_shifted(cur, shiftSrc, top, col, hx, hy, lane)) {
                         if (lane == 0u) {
                             if (col < 32u) atomic_fetch_or_explicit(&hLo, 1u << col, memory_order_relaxed);
                             else atomic_fetch_or_explicit(&hHi, 1u << (col - 32u), memory_order_relaxed);
@@ -1047,8 +1551,11 @@
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 threadgroup int tgOx, tgOy;
-                threadgroup uint tgDirtyLo, tgDirtyHi, tgDirtyCnt;
+                threadgroup uint tgDirtyLo, tgDirtyHi, tgDirtyCnt, tgSplitInfo;
                 threadgroup atomic_uint tgMovedLo, tgMovedHi;
+                threadgroup uint tgCleanCount, tgCandCnt;
+                threadgroup uint tgCands[16];
+                threadgroup atomic_uint tgStatRowLo, tgStatRowHi, tgShiftRowLo, tgShiftRowHi;
                 if (tid == 0u) {
                     uint svLo = atomic_load_explicit(&vLo, memory_order_relaxed);
                     uint svHi = atomic_load_explicit(&vHi, memory_order_relaxed);
@@ -1059,7 +1566,7 @@
 
                     int ox = vx, oy = vy;
                     uint shiftLo = svLo, shiftHi = svHi;
-                    if (hasHint && hCnt > vCnt) {
+                    if (hasHintWhole && hCnt > vCnt) {
                         ox = hx; oy = hy;
                         shiftLo = shLo; shiftHi = shHi;
                     }
@@ -1073,17 +1580,180 @@
                     tgOx = ox; tgOy = oy;
                     tgDirtyLo = dirtyLo; tgDirtyHi = dirtyHi;
                     tgDirtyCnt = popcount(dirtyLo) + popcount(dirtyHi);
+                    tgCleanCount = popcount(cleanLo) + popcount(cleanHi);
+                    tgSplitInfo = 0u;
                     atomic_store_explicit(&tgMovedLo, shiftLo, memory_order_relaxed);
                     atomic_store_explicit(&tgMovedHi, shiftHi, memory_order_relaxed);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
+                // Horizontal split-seam discovery (`Tag 10`, sticky headers/footers) when enabled and dirty tiles remain.
+                if (params.motionV2 != 0u && tgDirtyCnt > 0u) {
+                    int candX[3] = { tgOx, hx, vx };
+                    int candY[3] = { tgOy, hy, vy };
+                    for (uint vi = 0u; vi < 3u; vi++) {
+                        int cx = candX[vi], cy = candY[vi];
+                        if ((cx == 0 && cy == 0) || (cx != 0 && cy != 0) || abs(cx) > 128 || abs(cy) > 128) continue;
+                        if (vi >= 1u && cx == candX[0] && cy == candY[0]) continue;
+                        if (vi == 2u && cx == candX[1] && cy == candY[1]) continue;
+                        uint uLo = info[s].changedTilesLo, uHi = info[s].changedTilesHi & 0xFFu;
+                        uint probes[3];
+                        uint probeCnt = 0u;
+                        if (tid == 0u) {
+                            uint allCols[40];
+                            uint ac = 0u;
+                            for (uint c = 0u; c < TILES; c++) {
+                                if (((c < 32u ? uLo : uHi) & (1u << (c & 31u))) != 0u) allCols[ac++] = c;
+                            }
+                            if (ac > 0u) {
+                                if (ac <= 3u) {
+                                    for (uint i = 0u; i < ac; i++) tgCands[i] = allCols[i];
+                                    tgCandCnt = ac;
+                                } else {
+                                    tgCands[0] = allCols[0];
+                                    tgCands[1] = allCols[ac >> 1u];
+                                    tgCands[2] = allCols[ac - 1u];
+                                    tgCandCnt = 3u;
+                                }
+                            } else {
+                                tgCandCnt = 0u;
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        probeCnt = tgCandCnt;
+                        if (probeCnt == 0u) continue;
+                        for (uint i = 0u; i < probeCnt; i++) probes[i] = tgCands[i];
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                        // Collect unique candidate `splitInfo` codes across up to 3 unmatched probe columns.
+                        threadgroup uint tgSplitCands[12];
+                        threadgroup uint tgSplitCandCnt;
+                        if (tid == 0u) tgSplitCandCnt = 0u;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                        for (uint pi = 0u; pi < probeCnt; pi++) {
+                            if (tid == 0u) {
+                                atomic_store_explicit(&tgStatRowLo, 0u, memory_order_relaxed);
+                                atomic_store_explicit(&tgStatRowHi, 0u, memory_order_relaxed);
+                                atomic_store_explicit(&tgShiftRowLo, 0u, memory_order_relaxed);
+                                atomic_store_explicit(&tgShiftRowHi, 0u, memory_order_relaxed);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (tid < ROWS) {
+                                uint col = probes[pi];
+                                uint r = tid;
+                                uint y = top + r;
+                                int xBase = int(col * 128u);
+                                bool fitsX = (xBase + cx >= 0) && (xBase + cx + 128 <= int(W));
+                                int sy = int(y) + cy;
+                                bool fitsY = (sy >= 0) && (sy < int(H));
+                                bool statEq = true;
+                                bool shiftEq = fitsX && fitsY;
+                                for (uint rx = 0u; rx < 128u; rx += 4u) {
+                                    uint x = uint(xBase) + rx;
+                                    uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
+                                                     cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
+                                    if (statEq) {
+                                        uint b0 = y * W + x;
+                                        uint4 s4 = uint4(shiftSrc[b0], shiftSrc[b0 + 1u], shiftSrc[b0 + 2u], shiftSrc[b0 + 3u]);
+                                        if (any(c4 != s4)) statEq = false;
+                                    }
+                                    if (shiftEq) {
+                                        uint sx = uint(xBase + cx) + rx;
+                                        uint b1 = uint(sy) * W + sx;
+                                        uint4 m4 = uint4(shiftSrc[b1], shiftSrc[b1 + 1u], shiftSrc[b1 + 2u], shiftSrc[b1 + 3u]);
+                                        if (any(c4 != m4)) shiftEq = false;
+                                    }
+                                    if (!statEq && !shiftEq) break;
+                                }
+                                uint bit = 1u << (r & 31u);
+                                if (statEq) {
+                                    if (r < 32u) atomic_fetch_or_explicit(&tgStatRowLo, bit, memory_order_relaxed);
+                                    else atomic_fetch_or_explicit(&tgStatRowHi, bit, memory_order_relaxed);
+                                }
+                                if (shiftEq) {
+                                    if (r < 32u) atomic_fetch_or_explicit(&tgShiftRowLo, bit, memory_order_relaxed);
+                                    else atomic_fetch_or_explicit(&tgShiftRowHi, bit, memory_order_relaxed);
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (tid == 0u) {
+                                uint stLo = atomic_load_explicit(&tgStatRowLo, memory_order_relaxed);
+                                uint stHi = atomic_load_explicit(&tgStatRowHi, memory_order_relaxed);
+                                uint shLo = atomic_load_explicit(&tgShiftRowLo, memory_order_relaxed);
+                                uint shHi = atomic_load_explicit(&tgShiftRowHi, memory_order_relaxed);
+                                uint k = 0u;
+                                while (k < ROWS && (((k < 32u ? stLo : stHi) & (1u << (k & 31u))) != 0u)) k++;
+                                if (k >= 1u && k < ROWS) add_split_cand(tgSplitCands, tgSplitCandCnt, 0x80u | k);
+                                k = ROWS;
+                                while (k > 0u && ((((k - 1u) < 32u ? stLo : stHi) & (1u << ((k - 1u) & 31u))) != 0u)) k--;
+                                if (k >= 1u && k < ROWS) add_split_cand(tgSplitCands, tgSplitCandCnt, 0xC0u | k);
+                                k = 0u;
+                                while (k < ROWS && (((k < 32u ? shLo : shHi) & (1u << (k & 31u))) != 0u)) k++;
+                                if (k >= 1u && k < ROWS) add_split_cand(tgSplitCands, tgSplitCandCnt, 0xC0u | k);
+                                k = ROWS;
+                                while (k > 0u && ((((k - 1u) < 32u ? shLo : shHi) & (1u << ((k - 1u) & 31u))) != 0u)) k--;
+                                if (k >= 1u && k < ROWS) add_split_cand(tgSplitCands, tgSplitCandCnt, 0x80u | k);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+
+                        uint sCnt = tgSplitCandCnt;
+                        for (uint si = 0u; si < sCnt; si++) {
+                            uint code = tgSplitCands[si];
+                            if (tid == 0u) {
+                                atomic_store_explicit(&vLo, 0u, memory_order_relaxed);
+                                atomic_store_explicit(&vHi, 0u, memory_order_relaxed);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            for (uint col = sgId; col < TILES; col += 4u) {
+                                if (tile_matches_split(cur, shiftSrc, shiftSrc, top, col, cx, cy, code, lane)) {
+                                    if (lane == 0u) {
+                                        if (col < 32u) atomic_fetch_or_explicit(&vLo, 1u << col, memory_order_relaxed);
+                                        else atomic_fetch_or_explicit(&vHi, 1u << (col - 32u), memory_order_relaxed);
+                                    }
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (tid == 0u) {
+                                uint shLo = atomic_load_explicit(&vLo, memory_order_relaxed);
+                                uint shHi = atomic_load_explicit(&vHi, memory_order_relaxed);
+                                if ((shLo | shHi) != 0u) {
+                                    uint statLo = (~info[s].changedTilesLo) & ~shLo;
+                                    uint statHi = ((~info[s].changedTilesHi) & 0xFFu) & ~shHi;
+                                    uint cLo = shLo | statLo, cHi = shHi | statHi;
+                                    uint cCount = popcount(cLo) + popcount(cHi);
+                                    if (cCount > tgCleanCount) {
+                                        tgCleanCount = cCount;
+                                        tgOx = cx; tgOy = cy;
+                                        tgSplitInfo = code;
+                                        tgDirtyLo = ~cLo;
+                                        tgDirtyHi = (~cHi) & 0xFFu;
+                                        tgDirtyCnt = TILES - cCount;
+                                        atomic_store_explicit(&tgMovedLo, shLo, memory_order_relaxed);
+                                        atomic_store_explicit(&tgMovedHi, shHi, memory_order_relaxed);
+                                    }
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
+                }
+
                 int ox = tgOx, oy = tgOy;
+                uint splitCode = tgSplitInfo;
+                bool hasSplit = (splitCode & 0x80u) != 0u;
+                uint splitY = splitCode & 0x3Fu;
+                uint yStart = !hasSplit ? 0u : ((splitCode & 0x40u) != 0u ? 0u : splitY);
+                uint yEnd = !hasSplit ? ROWS : ((splitCode & 0x40u) != 0u ? splitY : ROWS);
                 if ((ox != 0 || oy != 0) && tid < TILES) {
                     uint col = tid;
                     uint bit = 1u << (col & 31u);
                     bool isDirty = ((col < 32u ? tgDirtyLo : tgDirtyHi) & bit) != 0u;
-                    if (isDirty && tile_use_offset(cur, prev, top, col, ox, oy, params.depth8 != 0u)) {
+                    bool voteShift = hasSplit
+                        ? tile_use_offset_rows(cur, prev, top, col, ox, oy, yStart, yEnd, params.depth8 != 0u)
+                        : tile_use_offset(cur, prev, top, col, ox, oy, params.depth8 != 0u);
+                    if (isDirty && voteShift) {
                         if (col < 32u) atomic_fetch_or_explicit(&tgMovedLo, bit, memory_order_relaxed);
                         else atomic_fetch_or_explicit(&tgMovedHi, bit, memory_order_relaxed);
                     }
@@ -1093,27 +1763,34 @@
                 if (tid == 0u) {
                     uint movedLo = atomic_load_explicit(&tgMovedLo, memory_order_relaxed);
                     uint movedHi = atomic_load_explicit(&tgMovedHi, memory_order_relaxed);
-                    if (movedLo == 0u && movedHi == 0u) { ox = 0; oy = 0; }
-                    plans[s] = { ox, oy, movedLo, movedHi, tgDirtyLo, tgDirtyHi, tgDirtyCnt, 0u, 0u, 0u, 0u, 0u };
+                    if (movedLo == 0u && movedHi == 0u) { ox = 0; oy = 0; splitCode = 0u; }
+                    plans[s] = { ox, oy, movedLo, movedHi, tgDirtyLo, tgDirtyHi, tgDirtyCnt, 0u, 0u, splitCode, 0u, 0u };
                 }
             }
 
             // =========================================================================
             // 7A. Build compact strip list & indirect dispatch args for Smart Text Classifier
             // =========================================================================
-            static inline bool is_small_stationary_video_ro(device const MotionPlan *plans, constant FrameParams &params, uint s) {
-                uint movedAny = plans[s].movedLo | plans[s].movedHi;
+            // A video in a small window: 4..12 dirty tiles and no tile that is an exact copy of the frame before at
+            // the strip's offset (`copied`, a page that scrolls). Until 0.7.25 this asked for no offset at all, and
+            // a pan inside the video (dirty tiles that the offset predicts better) sent the strip down the lossless
+            // motion route: a 960 x 540 video cost 1.2 MB a frame and a quarter of a core.
+            static inline bool is_small_stationary_video_ro(device const MotionPlan *plans, constant FrameParams &params, uint s,
+                                                            uint changedTilesLo, uint changedTilesHi) {
+                uint copied = ((plans[s].movedLo & ~plans[s].dirtyLo) & changedTilesLo)
+                            | ((plans[s].movedHi & ~plans[s].dirtyHi) & changedTilesHi);
                 return params.chromaEnabled != 0u && params.chromaTiles != 0u && params.qualityMode != 0u
                     && !bit45(params.forceLo, params.forceHi, s)
-                    && movedAny == 0u && plans[s].dirtyCount >= 4u && plans[s].dirtyCount <= 12u;
+                    && copied == 0u && plans[s].dirtyCount >= 4u && plans[s].dirtyCount <= 12u;
             }
 
             static inline bool needs_text_check_ro(device const StripInfoRO *info, device const int *reuseSlots,
                                                    device const MotionPlan *plans, constant FrameParams &params, uint s) {
                 return info[s].changed != 0u
                     && reuseSlots[s] < 0
+                    && plans[s].route != 11u
                     && (params.hasPrev == 0u || params.motionCopies == 0u || plans[s].dirtyCount > 12u
-                        || is_small_stationary_video_ro(plans, params, s));
+                        || is_small_stationary_video_ro(plans, params, s, info[s].changedTilesLo, info[s].changedTilesHi));
             }
 
             kernel void enc_classify_plan(
@@ -1152,7 +1829,19 @@
                 return atomic_load_explicit(&info[s].changed, memory_order_relaxed) != 0u
                     && reuseSlots[s] < 0
                     && (params.hasPrev == 0u || params.motionCopies == 0u || plans[s].dirtyCount > 12u
-                        || is_small_stationary_video_ro(plans, params, s));
+                        || is_small_stationary_video_ro(plans, params, s,
+                               atomic_load_explicit(&info[s].changedTilesLo, memory_order_relaxed),
+                               atomic_load_explicit(&info[s].changedTilesHi, memory_order_relaxed)));
+            }
+
+            // Once a strip has a confirmed narrow stroke, the full-strip rule already selects lossless.
+            // Tile-masked routes still need per-tile statistics. Previously chroma strips are typically video.
+            static inline bool needs_more_text_samples(device StripInfo *info, device const MotionPlan *plans,
+                                                      constant FrameParams &params, uint s, uint lane) {
+                if (bit45(params.prevChromaLo, params.prevChromaHi, s) || plans[s].dirtyCount <= 35u) return true;
+                uint found = 0u;
+                if (lane == 0u) found = atomic_load_explicit(&info[s].hasNarrowStrokes, memory_order_relaxed);
+                return simd_broadcast_first(found) == 0u;
             }
 
             kernel void enc_classify_changed(
@@ -1177,6 +1866,8 @@
                 if (localRow >= ROWS - 16u && s + 1u < STRIPS) neighbor = s + 1u;
                 bool checkS = needs_text_check(info, reuseSlots, plans, params, s);
                 bool checkN = (neighbor < STRIPS) && needs_text_check(info, reuseSlots, plans, params, neighbor);
+                checkS = checkS && needs_more_text_samples(info, plans, params, s, lane);
+                checkN = checkN && needs_more_text_samples(info, plans, params, neighbor, lane);
                 if (!checkS && !checkN) return;
 
                 uint4 w = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
@@ -1215,7 +1906,7 @@
                 for (int k = 0; k < 7; k++) yc[k] = rgb_to_ycocg(pxArr[k], d8);
 
                 uint flat = 0u, crispY = 0u, sharpC = 0u, narrow = 0u;
-                uint dCrispY = 0u, dSharpC = 0u;
+                uint dCrispY = 0u, dSharpC = 0u, dStaticC = 0u;
                 for (int k = 0; k < 4; k++) {
                     uint pxX = x + uint(k);
                     if (pxX == 0u) continue;
@@ -1240,6 +1931,7 @@
                     bool allUn = !c0 && !c1 && !c2 && !c3;
                     if (isCrispY && (allCh || allUn)) dCrispY++;
                     if (isSharpC && (allCh || allUn)) dSharpC++;
+                    if (isSharpC && allUn) dStaticC++;
 
                     int3 cNext = yc[k + 3];
                     int3 stroke = max(max(cPrev, cCur) - max(cPrev2, cNext),
@@ -1252,6 +1944,7 @@
                 uint sSharp = simd_sum(sharpC);
                 uint sDCrisp = simd_sum(dCrispY);
                 uint sDSharp = simd_sum(dSharpC);
+                uint sDStatic = simd_sum(dStaticC);
                 uint sNarrow = simd_sum(narrow);
                 if (lane == 0u) {
                     uint col = tgid.x;  // 1 TG wide = 32 lanes x 4 px = 128 px = 1 exact tile!
@@ -1264,21 +1957,49 @@
                             if (sFlat)   atomic_fetch_add_explicit(&info[s].dirtyFlatCount, sFlat, memory_order_relaxed);
                             if (sDCrisp) atomic_fetch_add_explicit(&info[s].dirtyCrispYCount, sDCrisp, memory_order_relaxed);
                             if (sDSharp) atomic_fetch_add_explicit(&info[s].dirtySharpFlatChroma, sDSharp, memory_order_relaxed);
+                            if (sDStatic) atomic_fetch_add_explicit(&info[s].dirtyStaticChroma, sDStatic, memory_order_relaxed);
                         }
                         if (sNarrow >= 5u) {
                             atomic_store_explicit(&info[s].hasNarrowStrokes, 1u, memory_order_relaxed);
                             if (tileDirty) {
-                                atomic_store_explicit(&info[s].dirtyHasNarrowStrokes, 1u, memory_order_relaxed);
+                                atomic_fetch_add_explicit(&info[s].dirtyHasNarrowStrokes, 1u, memory_order_relaxed);
                             }
                         }
                     }
                     if (checkN && sNarrow >= 5u) {
                         atomic_store_explicit(&info[neighbor].hasNarrowStrokes, 1u, memory_order_relaxed);
                         if (bit40(plans[neighbor].dirtyLo, plans[neighbor].dirtyHi, col)) {
-                            atomic_store_explicit(&info[neighbor].dirtyHasNarrowStrokes, 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&info[neighbor].dirtyHasNarrowStrokes, 1u, memory_order_relaxed);
                         }
                     }
                 }
+            }
+
+            // Whether the dirty tiles of strip `s` hold text or UI, which stays lossless.
+            // A single frame cannot tell a film from a page: anything with a flat quarter and one crisp edge, sixteen
+            // crisp edges, twelve sharp chroma edges or one row of thin strokes counts as text. A video scaled down
+            // into a window has all of those (blades of grass, an outline against the sky), so every strip of a
+            // 960 x 540 video went out lossless: 1.2 MB a frame and a quarter of a core.
+            // A strip that has changed like a video for half a second (`sustained`: four or more dirty tiles, none of
+            // them copied by a scroll, frame after frame) is judged by density instead. Measured per strip of seven
+            // tiles on text of 22 to 32 px over flat pages, wallpaper, blurred and unblurred video (rules.py): text has
+            // 53 or more crisp edges, video at most 43; thin-stroke rows 0 to 105 against 0 to 8; flat pages are 78%
+            // flat or more, video at most 58%. Coloured UI at rest inside the dirty tiles (a link, an icon beside
+            // the player) is text whatever moves next to it. Luma is native in every route, and whatever comes
+            // to rest is sent once more, lossless (`RetinaEncoder.encode(atRest:)`).
+            static inline bool dirty_text_or_ui(device const StripInfoRO *info, constant FrameParams &params, uint s, uint dirtyCnt) {
+                if (bit45(params.sustainedLo, params.sustainedHi, s)) {
+                    return (info[s].dirtyFlatCount >= dirtyCnt * 3275u)
+                        || (info[s].dirtyCrispYCount >= dirtyCnt * 8u)
+                        || (info[s].dirtyHasNarrowStrokes >= dirtyCnt * 2u)
+                        || (info[s].dirtyStaticChroma >= 4u);
+                }
+                return (info[s].dirtyFlatCount >= dirtyCnt * 3275u)
+                    || (info[s].dirtyFlatCount >= dirtyCnt * 1025u
+                        && (info[s].dirtyCrispYCount > 0u || info[s].dirtySharpFlatChroma > 0u))
+                    || (info[s].dirtyCrispYCount >= 16u)
+                    || (info[s].dirtySharpFlatChroma >= 12u)
+                    || (info[s].dirtyHasNarrowStrokes != 0u);
             }
 
             // =========================================================================
@@ -1297,8 +2018,8 @@
                 if (tid != 0u) return;
                 uint resWordOffset = 0u;
                 const uint maxResWords = STRIPS * 20u * MOTION_TILE_WORDS;
-                uint motionCnt = 0u, refCopyCnt = 0u, rankCnt = 0u, photoCnt = 0u, chromaCnt = 0u, compactCnt = 0u;
-                uint maxChromaBlocks = 0u;
+                uint motionCnt = 0u, motionV2Cnt = 0u, refCopyCnt = 0u, rankCnt = 0u, photoCnt = 0u, chromaCnt = 0u, compactCnt = 0u;
+                uint maxChromaBlocks = 0u, maxMotionV2Blocks = 0u;
 
                 for (uint s = 0u; s < STRIPS; s++) {
                     compactSizes[s] = 0u;
@@ -1307,8 +2028,17 @@
                     if (isChanged || isCarry) {
                         lists->refCopyStrips[refCopyCnt++] = s;
                     }
-                    if (!isChanged || reuseSlots[s] >= 0) {
+                    if (!isChanged) {
                         plans[s].route = 0u;
+                        continue;
+                    }
+                    if (reuseSlots[s] >= 0) {
+                        plans[s].route = 0u;
+                        if (params.motionV2 != 0u) lists->compactStrips[compactCnt++] = s;
+                        continue;
+                    }
+                    if (plans[s].route == 11u) {
+                        lists->compactStrips[compactCnt++] = s;
                         continue;
                     }
 
@@ -1327,18 +2057,12 @@
                     bool want420 = (params.qualityMode == 2u || params.qualityMode == 4u);
                     bool protectsText = (params.qualityMode == 1u || params.qualityMode == 2u);
 
-                    // Small/medium stationary video windows (4..12 dirty tiles = 512..1536 px wide, no scroll motion):
+                    // Small/medium video windows (4..12 dirty tiles = 512..1536 px wide, no tile copied by a scroll):
                     // prefer 100%-GPU Tile-Masked Tag 9 over CPU LZ4 whenever dirty tiles have no crisp text/UI!
-                    // Scrolling (movedAny != 0), typing/cursor (dirtyCnt < 4), and text/UI still take lossless route 1.
-                    if (params.chromaEnabled != 0u && params.chromaTiles != 0u && params.qualityMode != 0u
-                        && params.hasPrev != 0u && params.motionCopies != 0u && !forced
-                        && movedAny == 0u && dirtyCnt >= 4u && dirtyCnt <= 12u) {
-                        bool dirtyIsTextOrUI = (info[s].dirtyFlatCount >= dirtyCnt * 3275u)
-                                            || (info[s].dirtyFlatCount >= dirtyCnt * 1025u
-                                                && (info[s].dirtyCrispYCount > 0u || info[s].dirtySharpFlatChroma > 0u))
-                                            || (info[s].dirtyCrispYCount >= 16u)
-                                            || (info[s].dirtySharpFlatChroma >= 12u)
-                                            || (info[s].dirtyHasNarrowStrokes != 0u);
+                    // Scrolling (a copied tile), typing/cursor (dirtyCnt < 4), and text/UI still take lossless route 1.
+                    if (is_small_stationary_video_ro(plans, params, s, info[s].changedTilesLo, info[s].changedTilesHi)
+                        && params.hasPrev != 0u && params.motionCopies != 0u) {
+                        bool dirtyIsTextOrUI = dirty_text_or_ui(info, params, s, dirtyCnt);
                         if (!protectsText || !dirtyIsTextOrUI) {
                             plans[s].route = want420 ? 9u : 8u;
                             lists->chromaStrips[chromaCnt++] = s;
@@ -1351,6 +2075,16 @@
 
                     uint motionLimit = (params.photoEnabled != 0u || (params.chromaEnabled != 0u && params.qualityMode != 0u)) ? 12u : 20u;
                     if (canMotion && dirtyCnt <= motionLimit) {
+                        if (params.motionV2 != 0u) {
+                            uint nb = dirtyCnt * 4u;
+                            plans[s].route = 10u;
+                            if (nb > 0u) {
+                                lists->motionV2Strips[motionV2Cnt++] = s;
+                                if (nb > maxMotionV2Blocks) maxMotionV2Blocks = nb;
+                            }
+                            lists->compactStrips[compactCnt++] = s;
+                            continue;
+                        }
                         uint needWords = dirtyCnt * MOTION_TILE_WORDS;
                         if (resWordOffset + needWords <= maxResWords) {
                             plans[s].route = 1u;
@@ -1366,12 +2100,7 @@
                     if (params.chromaEnabled != 0u && params.chromaTiles != 0u && params.qualityMode != 0u
                         && params.hasPrev != 0u && params.motionCopies != 0u && !forced
                         && nonStatClean == 0u && dirtyCnt >= 1u && dirtyCnt <= 35u) {
-                        bool dirtyIsTextOrUI = (info[s].dirtyFlatCount >= dirtyCnt * 3275u)
-                                            || (info[s].dirtyFlatCount >= dirtyCnt * 1025u
-                                                && (info[s].dirtyCrispYCount > 0u || info[s].dirtySharpFlatChroma > 0u))
-                                            || (info[s].dirtyCrispYCount >= 16u)
-                                            || (info[s].dirtySharpFlatChroma >= 12u)
-                                            || (info[s].dirtyHasNarrowStrokes != 0u);
+                        bool dirtyIsTextOrUI = dirty_text_or_ui(info, params, s, dirtyCnt);
                         if (!protectsText || !dirtyIsTextOrUI) {
                             plans[s].route = want420 ? 9u : 8u;
                             lists->chromaStrips[chromaCnt++] = s;
@@ -1382,8 +2111,11 @@
                         }
                     }
 
+                    // A strip at rest that the display holds as chroma goes out exact (`exactLo`): it is forced, so
+                    // neither tile rule above took it.
                     bool wantChroma = (params.chromaEnabled != 0u && params.qualityMode != 0u)
-                                      && (!protectsText || !isTextOrUI);
+                                      && (!protectsText || !isTextOrUI)
+                                      && !bit45(params.exactLo, params.exactHi, s);
 
                     if (wantChroma) {
                         plans[s].route = want420 ? 6u : 5u;
@@ -1407,6 +2139,16 @@
                     }
                 }
 
+                // Full 4:2:0 strips update both references in the chroma preparation pass.
+                // Omit these strips from the separate reference update.
+                if (chromaCnt != 0u && (params.qualityMode == 2u || params.qualityMode == 4u)) {
+                    uint keep = 0u;
+                    for (uint j = 0u; j < refCopyCnt; ++j) {
+                        uint strip = lists->refCopyStrips[j];
+                        if (plans[strip].route != 6u) lists->refCopyStrips[keep++] = strip;
+                    }
+                    refCopyCnt = keep;
+                }
                 // Populate indirect dispatch args: 0 TGs skips the entire pass on GPU!
                 indArgs[0] = { motionCnt > 0u ? 40u : 0u, motionCnt, motionCnt > 0u ? 1u : 0u, 0u };
                 indArgs[1] = { refCopyCnt > 0u ? 40u : 0u, refCopyCnt * 16u, refCopyCnt > 0u ? 1u : 0u, 0u };
@@ -1421,13 +2163,81 @@
                 indArgs[5] = { maxChromaBlocks, chromaCnt, chromaCnt > 0u ? 1u : 0u, 0u };
                 indArgs[6] = { compactCnt, compactCnt > 0u ? 1u : 0u, compactCnt > 0u ? 1u : 0u, 0u };
                 indArgs[7] = { 0u, 0u, 0u, 0u };
+                indArgs[9] = { maxMotionV2Blocks, motionV2Cnt, motionV2Cnt > 0u ? 1u : 0u, 0u };
             }
 
             // =========================================================================
-            // 9. Indirect Motion Dirty-Tile Residual Pack (40 x motionCnt TGs)
+            // 9B. Indirect Tag 10 Motion V2 Bit-Plane Block Coder (`code_planes_tg`)
+            // =========================================================================
+            kernel void enc_motion_v2_blocks(
+                texture2d<uint, access::read> cur [[texture(0)]],
+                device const uint *prev [[buffer(0)]],
+                device const MotionPlan *plans [[buffer(1)]],
+                device const DispatchLists *lists [[buffer(2)]],
+                device uchar *blockOut [[buffer(3)]],
+                device uint *blockSizes [[buffer(4)]],
+                uint2 tgid [[threadgroup_position_in_grid]],
+                uint sgId [[simdgroup_index_in_threadgroup]],
+                uint lane [[thread_index_in_simdgroup]]
+            ) {
+                uint b = tgid.x;
+                uint s = lists->motionV2Strips[tgid.y];
+                MotionPlan p = plans[s];
+                uint t = b >> 2u;
+                if (t >= p.dirtyCount) return;
+                uint q = b & 3u;
+                uint col = nth_set_bit(p.dirtyLo, p.dirtyHi, t);
+                uint bit = 1u << (col & 31u);
+                bool shift = ((col < 32u ? p.movedLo : p.movedHi) & bit) != 0u;
+                uint splitInfo = p.pad0;
+                bool hasSplit = (splitInfo & 0x80u) != 0u;
+                bool topMoves = (splitInfo & 0x40u) != 0u;
+                uint splitY = splitInfo & 0x3Fu;
+                uint top = s * ROWS;
+                uint xBase = col * 128u;
+
+                threadgroup uint planes[32][64];
+                threadgroup uint planeSizes[32];
+                threadgroup uint planeGMasks[32];
+                threadgroup uint planeRaw[32];
+                threadgroup uint planeOffsets[32];
+
+                for (uint iter = 0u; iter < 8u; iter++) {
+                    uint g = iter * 8u + sgId;
+                    uint localIdx = g * 32u + lane;
+                    uint row = q * 16u + (localIdx >> 7u);
+                    uint lx = localIdx & 127u;
+                    uint x = xBase + lx;
+                    uint y = top + row;
+                    bool moveRow = !hasSplit || (topMoves ? (row < splitY) : (row >= splitY));
+                    bool useShift = shift && moveRow;
+                    uint sx = uint(int(x) + (useShift ? p.dx : 0));
+                    uint sy = uint(int(y) + (useShift ? p.dy : 0));
+                    uint cw = cur.read(uint2(x, y)).r;
+                    uint pw = prev[sy * W + sx];
+                    uint r = zig8(sub8(cw, pw));
+                    uint orAll = simd_or(r);
+                    planes[lane][g] = 0u;
+                    uint m = orAll;
+                    while (m != 0u) {
+                        uint bitIdx = ctz(m);
+                        m &= m - 1u;
+                        uint wPlane = uint(static_cast<simd_vote::vote_t>(simd_ballot((r & (1u << bitIdx)) != 0u)));
+                        if (lane == 0u) planes[bitIdx][g] = wPlane;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint bIdx = s * MAX_BLOCKS + b;
+                code_planes_tg(planes, planeSizes, planeGMasks, planeRaw, planeOffsets,
+                               blockOut + bIdx * BLOCK_STRIDE, blockSizes + bIdx, sgId, lane);
+            }
+
+            // =========================================================================
+            // 9. Indirect Motion Dirty-Tile Residual Pack (40 x motionCnt TGs, 128-bit vec4 read)
             // =========================================================================
             kernel void enc_motion_pack(
-                texture2d<uint, access::read> cur [[texture(0)]],
+                texture2d<uint, access::read> cur4 [[texture(0)]],
                 device const uint *prev [[buffer(0)]],
                 device const MotionPlan *plans [[buffer(1)]],
                 device const DispatchLists *lists [[buffer(2)]],
@@ -1453,24 +2263,26 @@
 
                 uint lx = tid2.x * 4u;
                 uint x = xBase + lx;
+                uint x4 = col * 32u + tid2.x;
                 uint sx = uint(int(x) + ox);
                 for (uint r = tid2.y; r < ROWS; r += 4u) {
                     uint y = top + r;
                     uint sy = uint(int(y) + oy);
                     uint prevIdx = sy * W + sx;
                     uint outIdx = outTileBase + r * 128u + lx;
-                    dirtyResiduals[outIdx + 0u] = cur.read(uint2(x + 0u, y)).r - prev[prevIdx + 0u];
-                    dirtyResiduals[outIdx + 1u] = cur.read(uint2(x + 1u, y)).r - prev[prevIdx + 1u];
-                    dirtyResiduals[outIdx + 2u] = cur.read(uint2(x + 2u, y)).r - prev[prevIdx + 2u];
-                    dirtyResiduals[outIdx + 3u] = cur.read(uint2(x + 3u, y)).r - prev[prevIdx + 3u];
+                    uint4 c4 = cur4.read(uint2(x4, y));
+                    dirtyResiduals[outIdx + 0u] = c4.x - prev[prevIdx + 0u];
+                    dirtyResiduals[outIdx + 1u] = c4.y - prev[prevIdx + 1u];
+                    dirtyResiduals[outIdx + 2u] = c4.z - prev[prevIdx + 2u];
+                    dirtyResiduals[outIdx + 3u] = c4.w - prev[prevIdx + 3u];
                 }
             }
 
             // =========================================================================
-            // 10. Indirect Reference Update (only touched strips: 40 x refCopyCnt*16 TGs!)
+            // 10. Indirect Reference Update (only touched strips: 40 x refCopyCnt*16 TGs, 128-bit vec4 read!)
             // =========================================================================
             kernel void enc_ref_copy(
-                texture2d<uint, access::read> cur [[texture(0)]],
+                texture2d<uint, access::read> cur4 [[texture(0)]],
                 device const uint *prevScalar [[buffer(0)]],
                 device uint4 *next [[buffer(1)]],
                 device uint4 *rawPrev [[buffer(2)]],
@@ -1500,15 +2312,30 @@
                         return;
                     }
                     uint route = plans[s].route;
-                    uint4 c4 = uint4(cur.read(uint2(x, y)).r, cur.read(uint2(x + 1u, y)).r,
-                                     cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
-                    if (route == 1u) {
+                    if (route == 11u) {
+                        uint rA = uint(plans[s].dx);
+                        uint4 rc = (localRow < rA)
+                            ? cacheStorage[plans[s].movedLo * STRIP_UINT4S + (ROWS - rA + localRow) * 1280u + gx]
+                            : cacheStorage[plans[s].movedHi * STRIP_UINT4S + (localRow - rA) * 1280u + gx];
+                        next[idx4] = rc;
+                        if (params.writeRawPrev != 0u) rawPrev[idx4] = rc;
+                        return;
+                    }
+                    // The 4:2:0 prep owns raw + reconstructed bytes for updated tiles.
+                    if (route == 9u && bit40(plans[s].dirtyLo, plans[s].dirtyHi, tgid.x)) return;
+                    uint4 c4 = cur4.read(uint2(gx, y));
+                    if (route == 1u || route == 10u) {
                         uint col = tgid.x;
                         bool isDirty = bit40(plans[s].dirtyLo, plans[s].dirtyHi, col);
                         bool isMoved = bit40(plans[s].movedLo, plans[s].movedHi, col);
+                        uint splitInfo = plans[s].pad0;
+                        bool hasSplit = (route == 10u) && ((splitInfo & 0x80u) != 0u);
+                        bool moveRow = !hasSplit || (((splitInfo & 0x40u) != 0u)
+                            ? (localRow < (splitInfo & 0x3Fu))
+                            : (localRow >= (splitInfo & 0x3Fu)));
                         if (isDirty) {
                             next[idx4] = c4;
-                        } else if (isMoved) {
+                        } else if (isMoved && moveRow) {
                             uint sy = uint(int(y) + plans[s].dy);
                             uint sx = uint(int(x) + plans[s].dx);
                             uint pBase = sy * W + sx;
@@ -1531,10 +2358,10 @@
             }
 
             // =========================================================================
-            // 11. Indirect GPU Rank Table Builder (check-before-atomic, 4 px/iter)
+            // 11. Indirect GPU Rank Table Builder (check-before-atomic, 128-bit vec4 read)
             // =========================================================================
             kernel void enc_photo_rank_hist(
-                texture2d<uint, access::read> cur [[texture(0)]],
+                texture2d<uint, access::read> cur4 [[texture(0)]],
                 device const DispatchLists *lists [[buffer(0)]],
                 device uint *rankHist [[buffer(1)]],
                 device uchar *rankMap [[buffer(2)]],
@@ -1557,9 +2384,8 @@
                 uint lastPx = 0u;
                 for (uint row = 0u; row < ROWS; row++) {
                     uint y = top + row;
-                    for (uint x = tid * 4u; x < W; x += 1024u) {
-                        uint4 px = uint4(cur.read(uint2(x + 0u, y)).r, cur.read(uint2(x + 1u, y)).r,
-                                         cur.read(uint2(x + 2u, y)).r, cur.read(uint2(x + 3u, y)).r);
+                    for (uint x4 = tid; x4 < 1280u; x4 += 256u) {
+                        uint4 px = cur4.read(uint2(x4, y));
                         uint arr[4] = { px.x, px.y, px.z, px.w };
                         for (uint k = 0u; k < 4u; k++) {
                             uint w = arr[k];
@@ -1807,15 +2633,16 @@
             }
 
             // =========================================================================
-            // 14A. Indirect Single-Read YCoCg 4:2:0 Prep (40 x chromaCnt*8 TGs)
+            // 14A. Indirect Single-Read YCoCg 4:2:0 Prep (40 x chromaCnt*8 TGs, 128-bit vec4 read!)
             // =========================================================================
             kernel void enc_ycocg420_prep(
-                texture2d<uint, access::read> cur [[texture(0)]],
+                texture2d<uint, access::read> cur4 [[texture(0)]],
                 device const MotionPlan *plans [[buffer(0)]],
                 device const DispatchLists *lists [[buffer(1)]],
                 device uint *ycocgOut [[buffer(2)]],
                 device uint4 *refsNext4 [[buffer(3)]],
                 constant FrameParams &params [[buffer(4)]],
+                device uint4 *rawPrev4 [[buffer(5)]],
                 uint2 tgid [[threadgroup_position_in_grid]],
                 uint2 tid2 [[thread_position_in_threadgroup]]
             ) {
@@ -1827,17 +2654,22 @@
                 if (plans[s].route == 9u && !bit40(plans[s].dirtyLo, plans[s].dirtyHi, tgid.x)) return;
 
                 bool d8 = params.depth8 != 0u;
-                uint x0 = xWord * 4u;
+                uint4 top4 = cur4.read(uint2(xWord, yTop));
+                uint4 bot4 = cur4.read(uint2(xWord, yTop + 1u));
+                if (params.writeRawPrev != 0u) {
+                    rawPrev4[yTop * 1280u + xWord] = top4;
+                    rawPrev4[(yTop + 1u) * 1280u + xWord] = bot4;
+                }
                 int r00, g00, b00, r01, g01, b01, r02, g02, b02, r03, g03, b03;
                 int r10, g10, b10, r11, g11, b11, r12, g12, b12, r13, g13, b13;
-                extract_rgb8(cur.read(uint2(x0 + 0u, yTop)).r,      d8, r00, g00, b00);
-                extract_rgb8(cur.read(uint2(x0 + 1u, yTop)).r,      d8, r01, g01, b01);
-                extract_rgb8(cur.read(uint2(x0 + 2u, yTop)).r,      d8, r02, g02, b02);
-                extract_rgb8(cur.read(uint2(x0 + 3u, yTop)).r,      d8, r03, g03, b03);
-                extract_rgb8(cur.read(uint2(x0 + 0u, yTop + 1u)).r, d8, r10, g10, b10);
-                extract_rgb8(cur.read(uint2(x0 + 1u, yTop + 1u)).r, d8, r11, g11, b11);
-                extract_rgb8(cur.read(uint2(x0 + 2u, yTop + 1u)).r, d8, r12, g12, b12);
-                extract_rgb8(cur.read(uint2(x0 + 3u, yTop + 1u)).r, d8, r13, g13, b13);
+                extract_rgb8(top4.x, d8, r00, g00, b00);
+                extract_rgb8(top4.y, d8, r01, g01, b01);
+                extract_rgb8(top4.z, d8, r02, g02, b02);
+                extract_rgb8(top4.w, d8, r03, g03, b03);
+                extract_rgb8(bot4.x, d8, r10, g10, b10);
+                extract_rgb8(bot4.y, d8, r11, g11, b11);
+                extract_rgb8(bot4.z, d8, r12, g12, b12);
+                extract_rgb8(bot4.w, d8, r13, g13, b13);
 
                 uint y00 = uint((r00 + 2 * g00 + b00 + 2) >> 2);
                 uint y01 = uint((r01 + 2 * g01 + b01 + 2) >> 2);
@@ -1903,6 +2735,24 @@
             // =========================================================================
             // 14B. Indirect Tag 9 YCoCg 4:2:0 Block Coder (maxChromaBlocks x chromaCnt TGs)
             // =========================================================================
+
+            // Transpose 32 residual words into bitplanes. Each step swaps one bit of the lane
+            // index with the corresponding bit of the word index. Lane p ends with plane p.
+            template <uint stride, uint lowMask>
+            static inline uint transpose_plane_step(uint word, uint lane) {
+                uint peer = simd_shuffle_xor(word, stride);
+                if ((lane & stride) != 0u) return (word & ~lowMask) | ((peer >> stride) & lowMask);
+                return (word & lowMask) | ((peer & lowMask) << stride);
+            }
+
+            static inline uint transpose_plane_word(uint word, uint lane) {
+                word = transpose_plane_step<1u,  0x55555555u>(word, lane);
+                word = transpose_plane_step<2u,  0x33333333u>(word, lane);
+                word = transpose_plane_step<4u,  0x0f0f0f0fu>(word, lane);
+                word = transpose_plane_step<8u,  0x00ff00ffu>(word, lane);
+                return transpose_plane_step<16u, 0x0000ffffu>(word, lane);
+            }
+
             kernel void enc_chroma420_blocks(
                 device const uint *ycocg [[buffer(0)]],
                 device const MotionPlan *plans [[buffer(1)]],
@@ -1995,15 +2845,7 @@
                     }
                     if (params.predict420 != 0u) r = sub8(r, r << (isChroma ? 16u : 8u));
                     r = zig8(r);
-                    uint orAll = simd_or(r);
-                    planes[lane][g] = 0u;
-                    uint m = orAll;
-                    while (m != 0u) {
-                        uint bit = ctz(m);
-                        m &= m - 1u;
-                        uint wPlane = uint(static_cast<simd_vote::vote_t>(simd_ballot((r & (1u << bit)) != 0u)));
-                        if (lane == 0u) planes[bit][g] = wPlane;
-                    }
+                    planes[lane][g] = transpose_plane_word(r, lane);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2025,6 +2867,7 @@
                 device uchar *compactOut [[buffer(6)]],
                 device uint *compactSizes [[buffer(7)]],
                 constant FrameParams &params [[buffer(8)]],
+                device const int *reuseSlots [[buffer(9)]],
                 uint tgid [[threadgroup_position_in_grid]],
                 uint tid [[thread_index_in_threadgroup]],
                 uint sgId [[simdgroup_index_in_threadgroup]],
@@ -2041,7 +2884,60 @@
 
                 if (tid == 0u) {
                     device uchar *dst = compactOut + s * STRIP_BYTES;
-                    if (route == 8u || route == 9u) {
+                    int rSlot = reuseSlots[s];
+                    if (rSlot >= 0) {
+                        uint sl = uint(rSlot);
+                        dst[0] = 5u;
+                        dst[1] = uchar((sl >> 8u) & 0xFFu);
+                        dst[2] = uchar(sl & 0xFFu);
+                        numBlocks = 0u;
+                        totalSize = 3u;
+                        compactSizes[s] = 3u;
+                    } else if (route == 11u) {
+                        uint rA = uint(p.dx);
+                        uint sA = p.movedLo, sB = p.movedHi;
+                        dst[0] = 11u;
+                        dst[1] = uchar(rA & 0xFFu);
+                        dst[2] = uchar((sA >> 8u) & 0xFFu); dst[3] = uchar(sA & 0xFFu);
+                        dst[4] = uchar((sB >> 8u) & 0xFFu); dst[5] = uchar(sB & 0xFFu);
+                        numBlocks = 0u;
+                        totalSize = 6u;
+                        compactSizes[s] = 6u;
+                    } else if (route == 10u) {
+                        uint nb = p.dirtyCount * 4u;
+                        numBlocks = nb;
+                        uint at = 24u;
+                        bool overflow = false;
+                        for (uint bi = 0u; bi < nb; bi++) {
+                            uint sz = blockSizes[s * MAX_BLOCKS + bi];
+                            if (sz == 0u || sz > 8200u) { overflow = true; break; }
+                            bOff[bi] = at;
+                            bLen[bi] = sz;
+                            at += sz;
+                            if (at >= STRIP_BYTES - 4u) { overflow = true; break; }
+                        }
+                        if (overflow) {
+                            totalSize = 0u;
+                            compactSizes[s] = 0u;
+                        } else {
+                            uint dxU = uint(p.dx), dyU = uint(p.dy);
+                            dst[0] = 10u;
+                            dst[1] = uchar(p.pad0 & 0xFFu);
+                            dst[2] = uchar((dxU >> 8u) & 0xFFu); dst[3] = uchar(dxU & 0xFFu);
+                            dst[4] = uchar((dyU >> 8u) & 0xFFu); dst[5] = uchar(dyU & 0xFFu);
+                            dst[6] = uchar((p.movedHi >> 24u) & 0xFFu); dst[7] = uchar((p.movedHi >> 16u) & 0xFFu);
+                            dst[8] = uchar((p.movedHi >> 8u) & 0xFFu);  dst[9] = uchar(p.movedHi & 0xFFu);
+                            dst[10] = uchar((p.movedLo >> 24u) & 0xFFu); dst[11] = uchar((p.movedLo >> 16u) & 0xFFu);
+                            dst[12] = uchar((p.movedLo >> 8u) & 0xFFu);  dst[13] = uchar(p.movedLo & 0xFFu);
+                            dst[14] = uchar((p.dirtyHi >> 24u) & 0xFFu); dst[15] = uchar((p.dirtyHi >> 16u) & 0xFFu);
+                            dst[16] = uchar((p.dirtyHi >> 8u) & 0xFFu);  dst[17] = uchar(p.dirtyHi & 0xFFu);
+                            dst[18] = uchar((p.dirtyLo >> 24u) & 0xFFu); dst[19] = uchar((p.dirtyLo >> 16u) & 0xFFu);
+                            dst[20] = uchar((p.dirtyLo >> 8u) & 0xFFu);  dst[21] = uchar(p.dirtyLo & 0xFFu);
+                            dst[22] = uchar((nb >> 8u) & 0xFFu); dst[23] = uchar(nb & 0xFFu);
+                            totalSize = at;
+                            compactSizes[s] = at;
+                        }
+                    } else if (route == 8u || route == 9u) {
                         uint K = p.dirtyCount;
                         uint nb = (route == 8u) ? (2u * K) : (K + ((K + 1u) >> 1u));
                         numBlocks = nb;
@@ -2141,7 +3037,8 @@
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 uint tot = totalSize;
-                if (tot == 0u) return;
+                uint nb = numBlocks;
+                if (tot == 0u || nb == 0u) return;
 
                 device uchar *dst = compactOut + s * STRIP_BYTES;
                 if (route == 4u && rankOk[s] != 0u && tid < 96u) {
@@ -2152,7 +3049,6 @@
                         uchar((w >> 16u) & 0xFFu), uchar((w >> 24u) & 0xFFu));
                 }
 
-                uint nb = numBlocks;
                 for (uint bi = sgId; bi < nb; bi += 8u) {
                     uint len = bLen[bi];
                     device const uchar *src = blockOut + (s * MAX_BLOCKS + bi) * BLOCK_STRIDE;
@@ -2195,9 +3091,10 @@
                     if (s < 32u) maskLo |= (1u << s); else maskHi |= (1u << (s - 32u));
                     uint route = plans[s].route;
                     uint sz = compactSizes[s];
-                    bool isGPU = (route >= 2u && route <= 9u && route != 7u && sz > 0u);
+                    bool isGPU = (sz > 0u) && (reuseSlots[s] >= 0 || route == 11u || route == 10u
+                                               || (route >= 2u && route <= 9u && route != 7u));
                     bool eligibleStash = bit45(params.eligibleStashLo, params.eligibleStashHi, s);
-                    if (!isGPU || reuseSlots[s] >= 0 || eligibleStash) {
+                    if (!isGPU || (reuseSlots[s] >= 0 && params.motionV2 == 0u) || eligibleStash) {
                         canPack = false;
                     } else if (canPack) {
                         if (cursor + 4u + sz > params.wireSlabCap) {
@@ -2209,7 +3106,7 @@
                         }
                     }
                 }
-                if (canPack && changedCnt > 0u && cursor >= 65536u) {
+                if (canPack && changedCnt > 0u && (params.motionV2 != 0u || cursor >= 65536u)) {
                     outPlan->packed = 1u;
                     outPlan->totalBytes = cursor;
                     outPlan->changedCount = changedCnt;
@@ -2264,17 +3161,62 @@
             }
             """
 
-        init?() {
+        init?(preferMetal4: Bool? = nil) {
             guard F.width == 5120, F.height == 2880, F.rows == 64, F.count == 45, F.pitch == 5120 * 4,
                   let device = MTLCreateSystemDefaultDevice(), device.hasUnifiedMemory,
-                  let queue = device.makeCommandQueue(),
-                  let library = try? device.makeLibrary(source: Self.metalSource, options: nil)
+                  let queue = device.makeCommandQueue()
             else { return nil }
 
-            func pso(_ name: String) -> MTLComputePipelineState? {
-                library.makeFunction(name: name).flatMap { try? device.makeComputePipelineState(function: $0) }
+            let envNoM4 = ProcessInfo.processInfo.environment["NO_METAL4"] != nil
+            let prefM4 = UserDefaults.standard.object(forKey: "retina.metal4") as? Bool ?? true
+            let wantM4 = preferMetal4 ?? (!envNoM4 && prefM4)
+
+            var compiledM4: [String: MTLComputePipelineState]?
+            var m4Candidate: AnyObject?
+            #if compiler(>=6.2)
+            if wantM4, #available(macOS 26.0, *), let m4 = Metal4State(device: device) {
+                let specs: [Metal4State.KernelSpec] = [
+                    .init(name: "enc_iosurface_fence_noop", tg: MTLSize(width: 1, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_keepalive",            tg: MTLSize(width: 1, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_diff_tiles",           tg: MTLSize(width: 32, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_diff_tiles_vec4",      tg: MTLSize(width: 32, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_fingerprint",          tg: MTLSize(width: 32, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_cache_match",          tg: MTLSize(width: 128, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_motion_search",        tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_motion_hint",          tg: MTLSize(width: 1, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_motion_eval",          tg: MTLSize(width: 128, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_classify_plan",        tg: MTLSize(width: 1, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_classify_changed",     tg: MTLSize(width: 32, height: 4, depth: 1), simdCoop: false),
+                    .init(name: "enc_route_strips",         tg: MTLSize(width: 1, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_motion_pack",          tg: MTLSize(width: 32, height: 4, depth: 1), simdCoop: false),
+                    .init(name: "enc_ref_copy",             tg: MTLSize(width: 32, height: 4, depth: 1), simdCoop: false),
+                    .init(name: "enc_photo_rank_hist",      tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_photo_encode_blocks",  tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_ycocg422_prep",        tg: MTLSize(width: 32, height: 4, depth: 1), simdCoop: false),
+                    .init(name: "enc_chroma422_blocks",     tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_ycocg420_prep",        tg: MTLSize(width: 32, height: 4, depth: 1), simdCoop: false),
+                    .init(name: "enc_chroma420_blocks",     tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_compact_strips",       tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_pack_wire_plan",       tg: MTLSize(width: 1, height: 1, depth: 1), simdCoop: false),
+                    .init(name: "enc_pack_wire_auto",       tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                    .init(name: "enc_motion_v2_blocks",     tg: MTLSize(width: 256, height: 1, depth: 1), simdCoop: true),
+                ]
+                if let psos = Metal4State.compilePipelines(device: device, source: Self.metalSource, specs: specs) {
+                    compiledM4 = psos
+                    m4Candidate = m4
+                }
             }
-            guard let diffTilesPSO = pso("enc_diff_tiles"),
+            #endif
+
+            let fallbackLib: MTLLibrary? = (compiledM4 == nil)
+                ? (try? device.makeLibrary(source: Self.metalSource, options: nil)) : nil
+            func pso(_ name: String) -> MTLComputePipelineState? {
+                if let p = compiledM4?[name] { return p }
+                return fallbackLib?.makeFunction(name: name).flatMap { try? device.makeComputePipelineState(function: $0) }
+            }
+            guard let iosurfaceFencePSO = pso("enc_iosurface_fence_noop"),
+                  let keepalivePSO = pso("enc_keepalive"),
+                  let diffTilesPSO = pso("enc_diff_tiles"),
                   diffTilesPSO.threadExecutionWidth == 32,
                   let fingerprintPSO = pso("enc_fingerprint"),
                   let cacheMatchPSO = pso("enc_cache_match"),
@@ -2292,9 +3234,11 @@
                   let chroma422PSO = pso("enc_chroma422_blocks"),
                   let ycocg420PrepPSO = pso("enc_ycocg420_prep"),
                   let chroma420PSO = pso("enc_chroma420_blocks"),
+                  chroma420PSO.threadExecutionWidth == 32,
                   let compactPSO = pso("enc_compact_strips"),
                   let packWirePlanPSO = pso("enc_pack_wire_plan"),
-                  let packWireAutoPSO = pso("enc_pack_wire_auto")
+                  let packWireAutoPSO = pso("enc_pack_wire_auto"),
+                  let motionV2BlocksPSO = pso("enc_motion_v2_blocks")
             else { return nil }
 
             func shared(_ bytes: Int) -> MTLBuffer? {
@@ -2302,13 +3246,14 @@
             }
             guard let stripInfoBuf = shared(F.count * MemoryLayout<StripInfo>.stride),
                   let cacheMetaBuf = shared(Self.maxCacheSlots * MemoryLayout<CacheMeta>.stride),
+                  let cacheRowFPBuf = shared(Self.maxCacheSlots * F.rows * 4),
                   let reuseSlotsBuf = shared(F.count * 4),
                   let skipMotionBuf = shared(F.count * 4),
                   let votesBuf = shared(F.count * MemoryLayout<MotionVote>.stride),
                   let hintBuf = shared(MemoryLayout<MotionHint>.stride),
                   let plansBuf = shared(F.count * MemoryLayout<MotionPlanGPU>.stride),
                   let indirectArgsBuf = shared(16 * 16),
-                  let dispatchListsBuf = shared(7 * F.count * 4),
+                  let dispatchListsBuf = shared(8 * F.count * 4),
                   let dirtyResBuf = shared(F.count * Self.maxMotionDirtyTiles * Self.motionTileWords * 4),
                   let rankHistBuf = shared(F.count * 384),
                   let rankMapBuf = shared(F.count * 3072),
@@ -2324,6 +3269,9 @@
 
             self.device = device
             self.queue = queue
+            retinaApplyGPUPriority(queue as AnyObject)
+            self.iosurfaceFencePSO = iosurfaceFencePSO
+            self.keepalivePSO = keepalivePSO
             self.diffTilesPSO = diffTilesPSO
             self.diffTilesVec4PSO = pso("enc_diff_tiles_vec4").flatMap { $0.threadExecutionWidth == 32 ? $0 : nil }
             self.fingerprintPSO = fingerprintPSO
@@ -2345,6 +3293,8 @@
             self.compactPSO = compactPSO
             self.packWirePlanPSO = packWirePlanPSO
             self.packWireAutoPSO = packWireAutoPSO
+            self.motionV2BlocksPSO = motionV2BlocksPSO
+            self.cacheRowFPBuf = cacheRowFPBuf
             self.stripInfoBuf = stripInfoBuf
             self.cacheMetaBuf = cacheMetaBuf
             self.reuseSlotsBuf = reuseSlotsBuf
@@ -2365,13 +3315,87 @@
             self.compactSizesBuf = compactSizesBuf
             self.wirePlanBuf = wirePlanBuf
             self.dummyBuf = dummyBuf
+
+            if #available(macOS 15.0, *), let residency = ResidencyTracker(device: device) {
+                let persistent: [MTLBuffer] = [
+                    stripInfoBuf, cacheMetaBuf, cacheRowFPBuf, reuseSlotsBuf, skipMotionBuf, votesBuf, hintBuf, plansBuf,
+                    indirectArgsBuf, dispatchListsBuf, dirtyResBuf, rankHistBuf, rankMapBuf, rankOkBuf,
+                    ycocgBuf, blockOutBuf, blockSizesBuf, compactOutBuf, compactSizesBuf, wirePlanBuf, dummyBuf
+                ]
+                for b in persistent { residency.add(b) }
+                var attachedToM4 = false
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *), let m4 = m4Candidate as? Metal4State {
+                    residency.add(m4.paramsBuf)
+                    residency.attach(to: m4.queue)
+                    self.metal4Storage = m4
+                    attachedToM4 = true
+                }
+                #endif
+                if !attachedToM4 {
+                    residency.attach(to: queue)
+                }
+                self.residencyStorage = residency
+            }
+        }
+
+        deinit {
+            if #available(macOS 15.0, *) {
+                for bound in textures.values { ResidencyTracker.releaseOneShot(bound.residencySet) }
+                for w in boundWireBuffers { ResidencyTracker.releaseOneShot(w.residencySet) }
+                if let residency = residencyStorage as? ResidencyTracker {
+                    #if compiler(>=6.2)
+                    if #available(macOS 26.0, *), let m4 = metal4Storage as? Metal4State {
+                        residency.detach(from: m4.queue)
+                        return
+                    }
+                    #endif
+                    residency.detach(from: queue)
+                }
+            }
+        }
+
+        private func trackResource(_ resource: MTLResource) {
+            if #available(macOS 15.0, *), let r = residencyStorage as? ResidencyTracker {
+                r.add(resource)
+            }
+        }
+
+        private func untrackResource(_ resource: MTLResource) {
+            if #available(macOS 15.0, *), let r = residencyStorage as? ResidencyTracker {
+                r.remove(resource)
+            }
+        }
+
+        private func commitResidencyIfNeeded() {
+            if #available(macOS 15.0, *), let r = residencyStorage as? ResidencyTracker {
+                r.commitIfNeeded()
+            }
+        }
+
+        private func wireResidencySet(for buffer: MTLBuffer) -> AnyObject? {
+            if let existing = boundWireBuffers.first(where: { $0.buffer === buffer }) {
+                return existing.residencySet
+            }
+            var rs: AnyObject?
+            if #available(macOS 15.0, *) {
+                rs = ResidencyTracker.makeOneShot(device: device, label: "DualScreen.WireSlab", allocations: [buffer])
+            }
+            boundWireBuffers.append(BoundWire(buffer: buffer, residencySet: rs))
+            while boundWireBuffers.count > 4 {
+                let oldest = boundWireBuffers.removeFirst()
+                if #available(macOS 15.0, *) { ResidencyTracker.releaseOneShot(oldest.residencySet) }
+            }
+            return rs
         }
 
         private func refBuffer(_ ptr: UnsafeMutableRawPointer) -> MTLBuffer? {
             if let b = refBuffers[ptr] { return b }
-            let b = device.makeBuffer(bytesNoCopy: ptr, length: F.stripBytes * F.count,
-                                      options: .storageModeShared, deallocator: nil)
+            guard let b = device.makeBuffer(bytesNoCopy: ptr, length: F.stripBytes * F.count,
+                                            options: .storageModeShared, deallocator: nil)
+            else { return nil }
             refBuffers[ptr] = b
+            trackResource(b)
             return b
         }
 
@@ -2381,13 +3405,20 @@
             guard let b = device.makeBuffer(bytesNoCopy: cache.rawStorage, length: cache.storageBytes,
                                             options: .storageModeShared, deallocator: nil)
             else { return nil }
+            if let old = cacheStorageBuf { untrackResource(old) }
             cacheBufferPtr = cache.rawStorage
             cacheStorageBuf = b
+            trackResource(b)
             syncedCacheVersion = .max
             return b
         }
 
-        func clearTextures() { textures.removeAll() }
+        func clearTextures() {
+            if #available(macOS 15.0, *) {
+                for bound in textures.values { ResidencyTracker.releaseOneShot(bound.residencySet) }
+            }
+            textures.removeAll()
+        }
 
         private func texture(for surface: IOSurfaceRef) -> BoundTex? {
             let id = IOSurfaceGetID(surface)
@@ -2400,19 +3431,26 @@
                                                              mipmapped: false)
             d.usage = [.shaderRead]
             d.storageMode = .shared
-            guard let t = device.makeTexture(descriptor: d, iosurface: surface, plane: 0) else { return nil }
-            var t4: MTLTexture?
-            if diffTilesVec4PSO != nil {
-                let d4 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Uint, width: F.width / 4, height: F.height,
-                                                                  mipmapped: false)
-                d4.usage = [.shaderRead]
-                d4.storageMode = .shared
-                t4 = device.makeTexture(descriptor: d4, iosurface: surface, plane: 0)
+            let d4 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Uint, width: F.width / 4, height: F.height,
+                                                              mipmapped: false)
+            d4.usage = [.shaderRead]
+            d4.storageMode = .shared
+            guard let t = device.makeTexture(descriptor: d, iosurface: surface, plane: 0),
+                  let t4 = device.makeTexture(descriptor: d4, iosurface: surface, plane: 0)
+            else { return nil }
+            var rs: AnyObject?
+            if #available(macOS 15.0, *) {
+                rs = ResidencyTracker.makeOneShot(device: device, label: "DualScreen.IOSurface", allocations: [t, t4])
             }
-            let bound = BoundTex(texture: t, texture4: t4, lastRun: runs)
+            let bound = BoundTex(texture: t, texture4: t4, residencySet: rs, lastRun: runs)
             if id != 0 {
-                textures = textures.filter { runs - $0.value.lastRun <= 180 }
-                while textures.count >= 32, let oldest = textures.min(by: { $0.value.lastRun < $1.value.lastRun }) {
+                let stale = textures.filter { runs - $0.value.lastRun > 3600 }
+                for (k, v) in stale {
+                    if #available(macOS 15.0, *) { ResidencyTracker.releaseOneShot(v.residencySet) }
+                    textures.removeValue(forKey: k)
+                }
+                while textures.count >= 24, let oldest = textures.min(by: { $0.value.lastRun < $1.value.lastRun }) {
+                    if #available(macOS 15.0, *) { ResidencyTracker.releaseOneShot(oldest.value.residencySet) }
                     textures.removeValue(forKey: oldest.key)
                 }
                 textures[id] = bound
@@ -2444,6 +3482,7 @@
             hasPrev: Bool,
             depth8: Bool,
             motionCopies: Bool,
+            motionV2: Bool = false,
             photoEnabled: Bool,
             photoRank: Bool,
             chromaEnabled: Bool,
@@ -2457,7 +3496,11 @@
             frameNumber: UInt64,
             recentScrolls: [(x: Int, y: Int)],
             skipMotion: [Bool],
-            wireOutBuffer: MTLBuffer?
+            wireOutBuffer: MTLBuffer?,
+            syncRawPrev: Bool = false,
+            dirtyHintMask: UInt64 = RetinaFrame.fullMask,
+            sustainedMask: UInt64 = 0,
+            exactMask: UInt64 = 0
         ) -> FrameResult? {
             defer { _fixLifetime(pixel) }
             guard let surfaceRef = CVPixelBufferGetIOSurface(pixel) else { return nil }
@@ -2479,18 +3522,27 @@
                                         fpLo: UInt32(truncatingIfNeeded: fp),
                                         fpHi: UInt32(truncatingIfNeeded: fp >> 32), pad: 0)
                 }
+                let rowFP = cacheRowFPBuf.contents().assumingMemoryBound(to: UInt32.self)
+                cache.rowFingerprints.withUnsafeBufferPointer { src in
+                    let n = min(src.count, activeCacheCount * F.rows)
+                    if n > 0 { memcpy(rowFP, src.baseAddress!, n * 4) }
+                }
                 syncedCacheVersion = cache.version
             }
 
             runs += 1
             lastWasCold = runs <= 2
-            guard let bound = texture(for: surface),
-                  let cb = queue.makeCommandBuffer(),
-                  let enc = cb.makeComputeCommandEncoder()
-            else { return nil }
-            let tex = bound.texture
+            guard let bound = texture(for: surface) else { return nil }
+            let ephemeralSurface = IOSurfaceGetID(surface) == 0
+            defer {
+                if ephemeralSurface, #available(macOS 15.0, *) {
+                    ResidencyTracker.releaseOneShot(bound.residencySet)
+                }
+            }
+            let wireRS = wireOutBuffer.flatMap { wireResidencySet(for: $0) }
 
             memset(stripInfoBuf.contents(), 0, F.count * MemoryLayout<StripInfo>.stride)
+            memset(plansBuf.contents(), 0, F.count * MemoryLayout<MotionPlanGPU>.stride)
             let reusePtr = reuseSlotsBuf.contents().assumingMemoryBound(to: Int32.self)
             for i in 0..<F.count { reusePtr[i] = -1 }
             let skipPtr = skipMotionBuf.contents().assumingMemoryBound(to: UInt32.self)
@@ -2511,6 +3563,7 @@
             let g1: (x: Int, y: Int) = recentScrolls.count > 1 ? recentScrolls[1] : (0, 0)
             let g2: (x: Int, y: Int) = recentScrolls.count > 2 ? recentScrolls[2] : (0, 0)
 
+            let effDirty = (dirtyHintMask == 0 ? F.fullMask : (dirtyHintMask & F.fullMask))
             var params = FrameParams()
             params.hasPrev = hasPrev ? 1 : 0
             params.depth8 = depth8 ? 1 : 0
@@ -2542,10 +3595,50 @@
             params.guess1Y = Int32(g1.y)
             params.guess2X = Int32(g2.x)
             params.guess2Y = Int32(g2.y)
+            params.dirtyHintLo = UInt32(truncatingIfNeeded: effDirty)
+            params.dirtyHintHi = UInt32(truncatingIfNeeded: effDirty >> 32)
+            params.motionV2 = (motionV2 && motionCopies) ? 1 : 0
+            params.sustainedLo = UInt32(truncatingIfNeeded: sustainedMask)
+            params.sustainedHi = UInt32(truncatingIfNeeded: sustainedMask >> 32)
+            params.exactLo = UInt32(truncatingIfNeeded: exactMask)
+            params.exactHi = UInt32(truncatingIfNeeded: exactMask >> 32)
+
+            commitResidencyIfNeeded()
+            let rawSyncTarget: MTLBuffer? = (syncRawPrev && hasPrev) ? rawPrev.flatMap { refBuffer($0) } : nil
+            let useV2 = motionV2 && motionCopies
+
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *), let m4 = metal4Storage as? Metal4State {
+                guard executeMetal4(
+                    m4: m4, bound: bound, wireResidencySet: wireRS,
+                    diffBuf: diffBuf, prevBuf: prevBuf, nextBuf: nextBuf, rawBuf: rawBuf,
+                    rawSyncTarget: rawSyncTarget, cBuf: cBuf, activeCacheCount: activeCacheCount,
+                    hasPrev: hasPrev, depth8: depth8, motionCopies: motionCopies, motionV2: useV2,
+                    photoEnabled: photoEnabled, photoRank: photoRank,
+                    chromaEnabled: chromaEnabled, qualityMode: qualityMode,
+                    wireOutBuffer: wireOutBuffer, params: params
+                ) else { return nil }
+                return buildFrameResult()
+            }
+            #endif
+
+            guard let cb = queue.makeCommandBuffer() else { return nil }
+            if #available(macOS 15.0, *) {
+                if let texRS = bound.residencySet as? MTLResidencySet { cb.useResidencySet(texRS) }
+                if let wrs = wireRS as? MTLResidencySet { cb.useResidencySet(wrs) }
+            }
+            if let rawTarget = rawSyncTarget {
+                guard let blit = cb.makeBlitCommandEncoder() else { return nil }
+                blit.copy(from: prevBuf, sourceOffset: 0, to: rawTarget, destinationOffset: 0, size: F.stripBytes * F.count)
+                blit.endEncoding()
+            }
+            guard let enc = cb.makeComputeCommandEncoder() else { return nil }
+            let tex = bound.texture
+            let tex4 = bound.texture4
             let pLen = MemoryLayout<FrameParams>.stride
 
             // 1. Tile-early-exit diff + exact 1800-tile equality (+ forced mask).
-            if let vec4PSO = diffTilesVec4PSO, let tex4 = bound.texture4 {
+            if let vec4PSO = diffTilesVec4PSO {
                 enc.setComputePipelineState(vec4PSO)
                 enc.setTexture(tex4, index: 0)
             } else {
@@ -2564,8 +3657,8 @@
                 enc.setTexture(tex, index: 0)
                 enc.setBuffer(stripInfoBuf, offset: 0, index: 0)
                 enc.setBytes(&params, length: pLen, index: 1)
-                enc.dispatchThreads(MTLSize(width: F.count, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                enc.dispatchThreadgroups(MTLSize(width: 2, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
                 if hasPrev, let cBuf {
                     enc.setComputePipelineState(cacheMatchPSO)
@@ -2575,6 +3668,8 @@
                     enc.setBuffer(cBuf, offset: 0, index: 2)
                     enc.setBuffer(reuseSlotsBuf, offset: 0, index: 3)
                     enc.setBytes(&params, length: pLen, index: 4)
+                    enc.setBuffer(cacheRowFPBuf, offset: 0, index: 5)
+                    enc.setBuffer(plansBuf, offset: 0, index: 6)
                     enc.dispatchThreadgroups(MTLSize(width: F.count, height: 1, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 }
@@ -2656,7 +3751,7 @@
             // 6. Indirect motion dirty-tile residual pack.
             if hasPrev && motionCopies {
                 enc.setComputePipelineState(motionPackPSO)
-                enc.setTexture(tex, index: 0)
+                enc.setTexture(tex4, index: 0)
                 enc.setBuffer(prevBuf, offset: 0, index: 0)
                 enc.setBuffer(plansBuf, offset: 0, index: 1)
                 enc.setBuffer(dispatchListsBuf, offset: 0, index: 2)
@@ -2665,9 +3760,22 @@
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
             }
 
+            // 6B. Indirect Tag 10 motion-v2 bit-plane residual blocks.
+            if hasPrev && useV2 {
+                enc.setComputePipelineState(motionV2BlocksPSO)
+                enc.setTexture(tex, index: 0)
+                enc.setBuffer(prevBuf, offset: 0, index: 0)
+                enc.setBuffer(plansBuf, offset: 0, index: 1)
+                enc.setBuffer(dispatchListsBuf, offset: 0, index: 2)
+                enc.setBuffer(blockOutBuf, offset: 0, index: 3)
+                enc.setBuffer(blockSizesBuf, offset: 0, index: 4)
+                enc.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: Self.indMotionV2,
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+
             // 7. Indirect ref carry/REUSE/motion/lossless copy (only touched strips!).
             enc.setComputePipelineState(refCopyPSO)
-            enc.setTexture(tex, index: 0)
+            enc.setTexture(tex4, index: 0)
             enc.setBuffer(prevBuf, offset: 0, index: 0)
             enc.setBuffer(nextBuf, offset: 0, index: 1)
             enc.setBuffer(rawBuf, offset: 0, index: 2)
@@ -2685,7 +3793,7 @@
             if mayEmitPhoto {
                 if !depth8 && photoRank {
                     enc.setComputePipelineState(rankHistPSO)
-                    enc.setTexture(tex, index: 0)
+                    enc.setTexture(tex4, index: 0)
                     enc.setBuffer(dispatchListsBuf, offset: 0, index: 0)
                     enc.setBuffer(rankHistBuf, offset: 0, index: 1)
                     enc.setBuffer(rankMapBuf, offset: 0, index: 2)
@@ -2728,12 +3836,13 @@
                                              threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 } else {
                     enc.setComputePipelineState(ycocg420PrepPSO)
-                    enc.setTexture(tex, index: 0)
+                    enc.setTexture(tex4, index: 0)
                     enc.setBuffer(plansBuf, offset: 0, index: 0)
                     enc.setBuffer(dispatchListsBuf, offset: 0, index: 1)
                     enc.setBuffer(ycocgBuf, offset: 0, index: 2)
                     enc.setBuffer(nextBuf, offset: 0, index: 3)
                     enc.setBytes(&params, length: pLen, index: 4)
+                    enc.setBuffer(rawBuf, offset: 0, index: 5)
                     enc.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: Self.indYcocgPrep,
                                              threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
 
@@ -2750,7 +3859,7 @@
             }
 
             // 10. Indirect compaction + indirect direct DR20 wire pack!
-            if photoEnabled || (chromaEnabled && qualityMode.usesChroma) {
+            if photoEnabled || (chromaEnabled && qualityMode.usesChroma) || useV2 {
                 enc.setComputePipelineState(compactPSO)
                 enc.setBuffer(plansBuf, offset: 0, index: 0)
                 enc.setBuffer(dispatchListsBuf, offset: 0, index: 1)
@@ -2761,6 +3870,7 @@
                 enc.setBuffer(compactOutBuf, offset: 0, index: 6)
                 enc.setBuffer(compactSizesBuf, offset: 0, index: 7)
                 enc.setBytes(&params, length: pLen, index: 8)
+                enc.setBuffer(reuseSlotsBuf, offset: 0, index: 9)
                 enc.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: Self.indCompact,
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
@@ -2792,7 +3902,10 @@
             cb.commit()
             cb.waitUntilCompleted()
             guard cb.status == .completed else { return nil }
+            return buildFrameResult()
+        }
 
+        private func buildFrameResult() -> FrameResult {
             let wp = wirePlanBuf.contents().assumingMemoryBound(to: WirePackPlan.self).pointee
             var offsets = [UInt32](repeating: 0, count: F.count)
             if wp.packed != 0 {
@@ -2815,10 +3928,419 @@
                 wireStripOffsets: offsets
             )
         }
+
+        #if compiler(>=6.2)
+        /// Native Metal 4 single-encoder pipeline (`MTL4CommandQueue` + reusable `MTL4CommandAllocator`/buffer +
+        /// two-level lean `MTLResidencySet` + GPU-only `MTLSharedEvent` IOSurface fence bridge + concurrent waves).
+        @available(macOS 26.0, *)
+        private func executeMetal4(
+            m4: Metal4State,
+            bound: BoundTex,
+            wireResidencySet: AnyObject?,
+            diffBuf: MTLBuffer,
+            prevBuf: MTLBuffer,
+            nextBuf: MTLBuffer,
+            rawBuf: MTLBuffer,
+            rawSyncTarget: MTLBuffer?,
+            cBuf: MTLBuffer?,
+            activeCacheCount: Int,
+            hasPrev: Bool,
+            depth8: Bool,
+            motionCopies: Bool,
+            motionV2: Bool,
+            photoEnabled: Bool,
+            photoRank: Bool,
+            chromaEnabled: Bool,
+            qualityMode: RetinaQualityMode,
+            wireOutBuffer: MTLBuffer?,
+            params: FrameParams
+        ) -> Bool {
+            m4.paramsBuf.contents().storeBytes(of: params, as: FrameParams.self)
+            let pAddr = m4.paramsBuf.gpuAddress
+            let indBase = indirectArgsBuf.gpuAddress
+            let tex = bound.texture
+            let texID = tex.gpuResourceID
+            let tex4ID = bound.texture4.gpuResourceID
+            let at = m4.argTable
+
+            m4.allocator.reset()
+            m4.commandBuffer.beginCommandBuffer(allocator: m4.allocator)
+            if let texRS = bound.residencySet as? MTLResidencySet {
+                m4.commandBuffer.useResidencySet(texRS)
+            }
+            if let wireRS = wireResidencySet as? MTLResidencySet {
+                m4.commandBuffer.useResidencySet(wireRS)
+            }
+            guard let enc = m4.commandBuffer.makeComputeCommandEncoder() else {
+                m4.commandBuffer.endCommandBuffer()
+                return false
+            }
+            enc.setArgumentTable(at)
+
+            // 0. Unified GPU blit for lazy rawPrev sync: overlaps concurrently with Passes 1..5 unless diffBuf == rawTarget.
+            var deferredBlitPending = false
+            if let rawTarget = rawSyncTarget {
+                enc.copy(sourceBuffer: prevBuf, sourceOffset: 0,
+                         destinationBuffer: rawTarget, destinationOffset: 0,
+                         size: F.stripBytes * F.count)
+                if diffBuf === rawTarget {
+                    enc.barrier(afterEncoderStages: .blit, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+                } else {
+                    deferredBlitPending = true
+                }
+            }
+
+            // 1. Tile-early-exit diff + exact 1800-tile equality (+ forced mask + dirtyRects strip filter).
+            if let vec4PSO = diffTilesVec4PSO {
+                enc.setComputePipelineState(vec4PSO)
+                at.setTexture(tex4ID, index: 0)
+            } else {
+                enc.setComputePipelineState(diffTilesPSO)
+                at.setTexture(texID, index: 0)
+            }
+            at.setAddress(diffBuf.gpuAddress, index: 0)
+            at.setAddress(stripInfoBuf.gpuAddress, index: 1)
+            at.setAddress(pAddr, index: 2)
+            enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 40, height: F.count, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+
+            // 2. Strip cache fingerprinting & GPU exact-match REUSE.
+            if activeCacheCount > 0 {
+                enc.setComputePipelineState(fingerprintPSO)
+                at.setTexture(texID, index: 0)
+                at.setAddress(stripInfoBuf.gpuAddress, index: 0)
+                at.setAddress(pAddr, index: 1)
+                enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 2, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                // Always barrier after fingerprint: fpLo/fpHi share StripInfo's 56-byte cache line with classify atomics.
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+
+                if hasPrev, let cBuf {
+                    enc.setComputePipelineState(cacheMatchPSO)
+                    at.setTexture(texID, index: 0)
+                    at.setAddress(stripInfoBuf.gpuAddress, index: 0)
+                    at.setAddress(cacheMetaBuf.gpuAddress, index: 1)
+                    at.setAddress(cBuf.gpuAddress, index: 2)
+                    at.setAddress(reuseSlotsBuf.gpuAddress, index: 3)
+                    at.setAddress(pAddr, index: 4)
+                    at.setAddress(cacheRowFPBuf.gpuAddress, index: 5)
+                    at.setAddress(plansBuf.gpuAddress, index: 6)
+                    enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: F.count, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+                }
+            }
+
+            // 3. Motion search + GPU majority-vote hint + shifted-exact eval.
+            if hasPrev && motionCopies {
+                enc.setComputePipelineState(motionSearchPSO)
+                at.setTexture(texID, index: 0)
+                at.setAddress(prevBuf.gpuAddress, index: 0)
+                at.setAddress(diffBuf.gpuAddress, index: 1)
+                at.setAddress(stripInfoBuf.gpuAddress, index: 2)
+                at.setAddress(reuseSlotsBuf.gpuAddress, index: 3)
+                at.setAddress(skipMotionBuf.gpuAddress, index: 4)
+                at.setAddress(votesBuf.gpuAddress, index: 5)
+                at.setAddress(pAddr, index: 6)
+                enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: F.count, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+
+                enc.setComputePipelineState(motionHintPSO)
+                at.setAddress(stripInfoBuf.gpuAddress, index: 0)
+                at.setAddress(reuseSlotsBuf.gpuAddress, index: 1)
+                at.setAddress(votesBuf.gpuAddress, index: 2)
+                at.setAddress(hintBuf.gpuAddress, index: 3)
+                at.setAddress(pAddr, index: 4)
+                enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+            }
+
+            enc.setComputePipelineState(motionEvalPSO)
+            at.setTexture(texID, index: 0)
+            at.setAddress(prevBuf.gpuAddress, index: 0)
+            at.setAddress(diffBuf.gpuAddress, index: 1)
+            at.setAddress(stripInfoBuf.gpuAddress, index: 2)
+            at.setAddress(votesBuf.gpuAddress, index: 3)
+            at.setAddress(hintBuf.gpuAddress, index: 4)
+            at.setAddress(reuseSlotsBuf.gpuAddress, index: 5)
+            at.setAddress(plansBuf.gpuAddress, index: 6)
+            at.setAddress(pAddr, index: 7)
+            enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: F.count, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+
+            // 4. Indirect Smart Sharp Text classifier.
+            if chromaEnabled && qualityMode.usesChroma && qualityMode.protectsText {
+                enc.setComputePipelineState(classifyPlanPSO)
+                at.setAddress(stripInfoBuf.gpuAddress, index: 0)
+                at.setAddress(reuseSlotsBuf.gpuAddress, index: 1)
+                at.setAddress(plansBuf.gpuAddress, index: 2)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 3)
+                at.setAddress(indBase, index: 4)
+                at.setAddress(pAddr, index: 5)
+                enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+
+                enc.setComputePipelineState(classifyPSO)
+                at.setTexture(texID, index: 0)
+                at.setAddress(diffBuf.gpuAddress, index: 0)
+                at.setAddress(stripInfoBuf.gpuAddress, index: 1)
+                at.setAddress(reuseSlotsBuf.gpuAddress, index: 2)
+                at.setAddress(plansBuf.gpuAddress, index: 3)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 4)
+                at.setAddress(pAddr, index: 5)
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indClassify),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+            }
+
+            // 5. Strip routing + compact indirect dispatch list builder.
+            enc.setComputePipelineState(routeStripsPSO)
+            at.setAddress(stripInfoBuf.gpuAddress, index: 0)
+            at.setAddress(reuseSlotsBuf.gpuAddress, index: 1)
+            at.setAddress(plansBuf.gpuAddress, index: 2)
+            at.setAddress(dispatchListsBuf.gpuAddress, index: 3)
+            at.setAddress(indBase, index: 4)
+            at.setAddress(compactSizesBuf.gpuAddress, index: 5)
+            at.setAddress(pAddr, index: 6)
+            enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            enc.barrier(afterEncoderStages: deferredBlitPending ? [.dispatch, .blit] : .dispatch,
+                        beforeEncoderStages: .dispatch, visibilityOptions: .device)
+
+            // --- CONCURRENT WAVE A ---
+            // All dispatches below write to strictly disjoint buffers / 512-byte-aligned tiles and run in parallel
+            // across Apple Silicon GPU cores in Metal 4!
+            let mayEmitPhoto = photoEnabled && !(chromaEnabled && qualityMode.usesChroma && !qualityMode.protectsText)
+            let needRank = mayEmitPhoto && !depth8 && photoRank
+            let activeChroma = chromaEnabled && qualityMode.usesChroma
+
+            // 6. Indirect motion dirty-tile residual pack (writes dirtyResBuf, 128-bit vec4 read).
+            if hasPrev && motionCopies {
+                enc.setComputePipelineState(motionPackPSO)
+                at.setTexture(tex4ID, index: 0)
+                at.setAddress(prevBuf.gpuAddress, index: 0)
+                at.setAddress(plansBuf.gpuAddress, index: 1)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 2)
+                at.setAddress(dirtyResBuf.gpuAddress, index: 3)
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indMotionPack),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+            }
+
+            // 6B. Indirect Tag 10 motion-v2 bit-plane residual blocks (writes disjoint blockOut strips).
+            if hasPrev && motionV2 {
+                enc.setComputePipelineState(motionV2BlocksPSO)
+                at.setTexture(texID, index: 0)
+                at.setAddress(prevBuf.gpuAddress, index: 0)
+                at.setAddress(plansBuf.gpuAddress, index: 1)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 2)
+                at.setAddress(blockOutBuf.gpuAddress, index: 3)
+                at.setAddress(blockSizesBuf.gpuAddress, index: 4)
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indMotionV2),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+
+            // 7. Indirect ref carry/REUSE/motion/lossless copy (writes non-chroma nextBuf tiles + rawBuf, 128-bit vec4 read).
+            enc.setComputePipelineState(refCopyPSO)
+            at.setTexture(tex4ID, index: 0)
+            at.setAddress(prevBuf.gpuAddress, index: 0)
+            at.setAddress(nextBuf.gpuAddress, index: 1)
+            at.setAddress(rawBuf.gpuAddress, index: 2)
+            at.setAddress((cBuf ?? dummyBuf).gpuAddress, index: 3)
+            at.setAddress(stripInfoBuf.gpuAddress, index: 4)
+            at.setAddress(reuseSlotsBuf.gpuAddress, index: 5)
+            at.setAddress(plansBuf.gpuAddress, index: 6)
+            at.setAddress(dispatchListsBuf.gpuAddress, index: 7)
+            at.setAddress(pAddr, index: 8)
+            enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indRefCopy),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+
+            // 8A. Indirect Tag 8 rank histogram (128-bit vec4 read), OR 8B early when rank is unused.
+            if needRank {
+                enc.setComputePipelineState(rankHistPSO)
+                at.setTexture(tex4ID, index: 0)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 0)
+                at.setAddress(rankHistBuf.gpuAddress, index: 1)
+                at.setAddress(rankMapBuf.gpuAddress, index: 2)
+                at.setAddress(rankOkBuf.gpuAddress, index: 3)
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indRankHist),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            } else if mayEmitPhoto {
+                enc.setComputePipelineState(photoEncodePSO)
+                at.setTexture(texID, index: 0)
+                at.setAddress(plansBuf.gpuAddress, index: 0)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 1)
+                at.setAddress(rankMapBuf.gpuAddress, index: 2)
+                at.setAddress(rankOkBuf.gpuAddress, index: 3)
+                at.setAddress(blockOutBuf.gpuAddress, index: 4)
+                at.setAddress(blockSizesBuf.gpuAddress, index: 5)
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indPhotoEncode),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+
+            // 9A. Indirect YCoCg prep (writes ycocgBuf + disjoint chroma nextBuf tiles; 4:2:0 uses 128-bit vec4 read).
+            if activeChroma {
+                enc.setComputePipelineState(qualityMode.is420 ? ycocg420PrepPSO : ycocg422PrepPSO)
+                at.setTexture(qualityMode.is420 ? tex4ID : texID, index: 0)
+                at.setAddress(plansBuf.gpuAddress, index: 0)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 1)
+                at.setAddress(ycocgBuf.gpuAddress, index: 2)
+                at.setAddress(nextBuf.gpuAddress, index: 3)
+                at.setAddress(pAddr, index: 4)
+                if qualityMode.is420 { at.setAddress(rawBuf.gpuAddress, index: 5) }
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indYcocgPrep),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+            }
+
+            // --- CONCURRENT WAVE B ---
+            if needRank || activeChroma {
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+                if needRank {
+                    enc.setComputePipelineState(photoEncodePSO)
+                    at.setTexture(texID, index: 0)
+                    at.setAddress(plansBuf.gpuAddress, index: 0)
+                    at.setAddress(dispatchListsBuf.gpuAddress, index: 1)
+                    at.setAddress(rankMapBuf.gpuAddress, index: 2)
+                    at.setAddress(rankOkBuf.gpuAddress, index: 3)
+                    at.setAddress(blockOutBuf.gpuAddress, index: 4)
+                    at.setAddress(blockSizesBuf.gpuAddress, index: 5)
+                    enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indPhotoEncode),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
+                if activeChroma {
+                    if !qualityMode.is420 {
+                        enc.setComputePipelineState(chroma422PSO)
+                        at.setAddress(ycocgBuf.gpuAddress, index: 0)
+                        at.setAddress(plansBuf.gpuAddress, index: 1)
+                        at.setAddress(dispatchListsBuf.gpuAddress, index: 2)
+                        at.setAddress(blockOutBuf.gpuAddress, index: 3)
+                        at.setAddress(blockSizesBuf.gpuAddress, index: 4)
+                    } else {
+                        enc.setComputePipelineState(chroma420PSO)
+                        at.setAddress(ycocgBuf.gpuAddress, index: 0)
+                        at.setAddress(plansBuf.gpuAddress, index: 1)
+                        at.setAddress(dispatchListsBuf.gpuAddress, index: 2)
+                        at.setAddress(blockOutBuf.gpuAddress, index: 3)
+                        at.setAddress(blockSizesBuf.gpuAddress, index: 4)
+                        at.setAddress(pAddr, index: 5)
+                    }
+                    enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indChromaBlocks),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
+            }
+
+            // 10. Indirect compaction + direct DR20 wire pack.
+            if photoEnabled || activeChroma || motionV2 {
+                enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+                enc.setComputePipelineState(compactPSO)
+                at.setAddress(plansBuf.gpuAddress, index: 0)
+                at.setAddress(dispatchListsBuf.gpuAddress, index: 1)
+                at.setAddress(rankHistBuf.gpuAddress, index: 2)
+                at.setAddress(rankOkBuf.gpuAddress, index: 3)
+                at.setAddress(blockOutBuf.gpuAddress, index: 4)
+                at.setAddress(blockSizesBuf.gpuAddress, index: 5)
+                at.setAddress(compactOutBuf.gpuAddress, index: 6)
+                at.setAddress(compactSizesBuf.gpuAddress, index: 7)
+                at.setAddress(pAddr, index: 8)
+                at.setAddress(reuseSlotsBuf.gpuAddress, index: 9)
+                enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indCompact),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+                if let wireOutBuffer {
+                    enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+                    enc.setComputePipelineState(packWirePlanPSO)
+                    at.setAddress(stripInfoBuf.gpuAddress, index: 0)
+                    at.setAddress(reuseSlotsBuf.gpuAddress, index: 1)
+                    at.setAddress(plansBuf.gpuAddress, index: 2)
+                    at.setAddress(compactSizesBuf.gpuAddress, index: 3)
+                    at.setAddress(wireOutBuffer.gpuAddress, index: 4)
+                    at.setAddress(wirePlanBuf.gpuAddress, index: 5)
+                    at.setAddress(indBase, index: 6)
+                    at.setAddress(pAddr, index: 7)
+                    enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 1, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+                    enc.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
+                    enc.setComputePipelineState(packWireAutoPSO)
+                    at.setAddress(compactOutBuf.gpuAddress, index: 0)
+                    at.setAddress(wireOutBuffer.gpuAddress, index: 1)
+                    at.setAddress(wirePlanBuf.gpuAddress, index: 2)
+                    enc.dispatchThreadgroups(indirectBuffer: indBase + UInt64(Self.indPackWire),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
+            } else {
+                wirePlanBuf.contents().assumingMemoryBound(to: UInt32.self)[0] = 0
+            }
+
+            enc.endEncoding()
+            m4.commandBuffer.endCommandBuffer()
+
+            // GPU-only IOSurface fence bridge: Metal 3 queue acquires WindowServer's implicit kernel IOSurface fence
+            // and signals `bridgeEvent` on the GPU; Metal 4 waits on `bridgeEvent` in GPU hardware with ZERO CPU
+            // `IOSurfaceLock` stall and zero CPU wakeup bubble between WindowServer finish and Metal 4 start!
+            guard let cbBridge = queue.makeCommandBuffer(),
+                  let encBridge = cbBridge.makeComputeCommandEncoder()
+            else { return false }
+            encBridge.setComputePipelineState(iosurfaceFencePSO)
+            encBridge.setTexture(tex, index: 0)
+            encBridge.setBuffer(dummyBuf, offset: 0, index: 0)
+            encBridge.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                           threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            encBridge.endEncoding()
+            m4.bridgeCounter &+= 1
+            let syncVal = m4.bridgeCounter
+            cbBridge.encodeSignalEvent(m4.bridgeEvent, value: syncVal)
+            cbBridge.commit()
+
+            m4.lastCommitFailed = false
+            let sem = DispatchSemaphore(value: 0)
+            let opts = MTL4CommitOptions()
+            opts.addFeedbackHandler { feedback in
+                if feedback.error != nil { m4.lastCommitFailed = true }
+                sem.signal()
+            }
+            m4.queue.waitForEvent(m4.bridgeEvent, value: syncVal)
+            m4.queue.commit([m4.commandBuffer], options: opts)
+            sem.wait()
+            return !m4.lastCommitFailed
+        }
+        #endif
+
+        /// Lightweight 1-thread Metal 4 keepalive (~0.15 ms) that keeps the core `MTLResidencySet` wired in macOS 27
+        /// GPU page tables across brief idle/CPU-only gaps, eliminating 28-52 ms cold-wake stalls on movement start.
+        func keepWarm() {
+            #if compiler(>=6.2)
+            guard #available(macOS 26.0, *), runs > 0, let m4 = metal4Storage as? Metal4State else { return }
+            commitResidencyIfNeeded()
+            m4.allocator.reset()
+            m4.commandBuffer.beginCommandBuffer(allocator: m4.allocator)
+            guard let enc = m4.commandBuffer.makeComputeCommandEncoder() else {
+                m4.commandBuffer.endCommandBuffer()
+                return
+            }
+            let at = m4.argTable
+            enc.setArgumentTable(at)
+            enc.setComputePipelineState(keepalivePSO)
+            at.setAddress(dummyBuf.gpuAddress, index: 0)
+            enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            enc.endEncoding()
+            m4.commandBuffer.endCommandBuffer()
+            let sem = DispatchSemaphore(value: 0)
+            let opts = MTL4CommitOptions()
+            opts.addFeedbackHandler { _ in sem.signal() }
+            m4.queue.commit([m4.commandBuffer], options: opts)
+            sem.wait()
+            #endif
+        }
     }
 
     /// Adaptive GPU encode policy: keeps the Apple Silicon GPU encoder active unless sustained active GPU
-    /// contention (5 consecutive active frames > 30 ms arriving within 150 ms of each other) threatens 60 fps.
+    /// contention (5 consecutive active frames > 14 ms arriving within 150 ms of each other) threatens 60 fps.
     /// Idle power-rail wake frames (dt > 150 ms since the previous GPU run) are never treated as contention,
     /// and recovery probes run 2 consecutive frames so frame 1 wakes GPU clocks and frame 2 measures warm speed.
     struct RetinaGPUEncodePolicy {
@@ -2830,22 +4352,37 @@
         private var backoff = 60
         private var lastActiveAt: Double = -1
 
+        /// True when active GPU encode latency is elevated under system GPU contention (e.g. compositor/browser
+        /// saturation) and the CPU encoder is measurably faster for interactive desktop/UI work.
+        /// Auto-expires after 750 ms of GPU inactivity so a transient spike can never permanently lock out the GPU.
+        func isContended(vsCPU cpuMs: Double?, now: Double? = nil, usesMetal4: Bool = false) -> Bool {
+            guard let g = gpuMs else { return false }
+            if let now, lastActiveAt >= 0, now - lastActiveAt > 0.75 { return false }
+            if usesMetal4 {
+                // Contended Metal 4 GPU frames yield to faster CPU encoding during interactive desktop/scroll bursts.
+                if g > 11.0 { return true }
+                if let c = cpuMs, c >= 4.0, g > 8.0, g > c * 1.45 { return true }
+                return false
+            }
+            if g > 9.5 { return true }
+            if let c = cpuMs, g > 6.5, g > c * 1.35 { return true }
+            return false
+        }
+
         mutating func useGPU() -> Bool {
             if usingGPU { return true }
-            if probeFramesLeft > 0 {
-                probeFramesLeft -= 1
-                return true
-            }
+            if probeFramesLeft > 0 { return true }
             countdown -= 1
             if countdown <= 0 {
                 countdown = backoff
-                probeFramesLeft = 1  // run 2 consecutive probe frames: frame 1 wakes clocks, frame 2 measures warm
+                probeFramesLeft = 2  // Count completed probes. Frames handled on the CPU do not consume one.
                 return true
             }
             return false
         }
 
         mutating func record(ms: Double, failed: Bool, now: Double) {
+            if !usingGPU, probeFramesLeft > 0 { probeFramesLeft -= 1 }
             let dt = lastActiveAt >= 0 ? (now - lastActiveAt) : 1.0
             lastActiveAt = now
             if failed {
@@ -2860,7 +4397,7 @@
             let wasIdleWake = dt > 0.15
             if wasIdleWake {
                 consecutiveSlow = 0
-                if ms <= 20.0 {
+                if ms <= 12.0 {
                     gpuMs = gpuMs.map { $0 + (ms - $0) * 0.2 } ?? ms
                     if !usingGPU {
                         usingGPU = true
@@ -2870,7 +4407,7 @@
                 }
                 return
             }
-            if ms > 30.0 {
+            if ms > 14.0 {
                 consecutiveSlow += 1
                 if (!usingGPU && probeFramesLeft == 0) || consecutiveSlow >= 5 {
                     usingGPU = false
@@ -2883,7 +4420,7 @@
             } else {
                 consecutiveSlow = 0
                 gpuMs = gpuMs.map { $0 + (ms - $0) * 0.2 } ?? ms
-                if !usingGPU && ms <= 20.0 {
+                if !usingGPU {
                     usingGPU = true
                     probeFramesLeft = 0
                     backoff = 60

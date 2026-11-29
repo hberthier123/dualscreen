@@ -79,12 +79,30 @@ final class CursorCoalescer: @unchecked Sendable {
     let maximum = NSButton(checkboxWithTitle: label("retina.quality"), target: nil, action: nil)
     let vsync = NSButton(checkboxWithTitle: label("retina.vsync"), target: nil, action: nil)
     private var viewer: RetinaVideoViewer?, panel: RetinaPanel?, pictureScreen: NSScreen?
+    private let brightnessWorker = DisplayBrightnessWorker()
+    private let colorProfiles = DisplayProfileController()
+    private var lastReportedBrightness: Double?
+    private var activeDisplayID: CGDirectDisplayID {
+        let screen = pictureScreen ?? window.screen ?? NSScreen.main
+        return (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+    }
+    private func reportBrightness(force: Bool = false) {
+        guard let peer, let level = DisplayBrightness.current(display: activeDisplayID) else { return }
+        if force || lastReportedBrightness.map({ abs($0 - level) >= 0.005 }) ?? true {
+            lastReportedBrightness = level
+            peer.send(.controlMessage(action: RetinaHostReport.brightnessStateAction(level)))
+        }
+    }
     private var remotePoint: CGPoint?
     private var remoteShape: (Double, Double, Data)?
     private var cursorCoalescer: CursorCoalescer?
     private var viewerSerial = 0
     private var requested = false, allowsViewerInput = false, retinaSupported = false, announcedStash = false, announcedGPULZ4 = false
+    private let transport = NSPopUpButton()
+    private var offeredPlain = false, sessionVSync: Bool?
+    private var announcedPipeWindow = false
     var nearby = [NearbyComputer](), peer: PeerLink?, token = UUID(), trusted = (try? TrustedDevices.load()) ?? []
+    private var audioRetryAfter = Date.distantPast
     var audio: AudioPlayback?, endpoint: NWEndpoint?, wasConnected = false
     /// Whether the current session was opened on the cable (nil: typed address or non-retina mode, never upgraded).
     private var connectedWired: Bool?
@@ -97,18 +115,19 @@ final class CursorCoalescer: @unchecked Sendable {
     /// Counts as user activity on the iMac: wakes the panel when a picture starts and, repeated while the picture is
     /// on screen, keeps the screen saver and the lock screen (which follow idle time) from starting.
     private func declareActivity() {
+        guard awake != nil else { return }
         lastActivity = Date()
         IOPMAssertionDeclareUserActivity("DualScreen picture" as CFString, kIOPMUserActiveLocal, &activityID)
     }
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        // A display has no local input of its own: without this the iMac idles into system sleep (1 min here),
-        // dims, starts the screen saver and locks while it is showing the other Mac.
-        // `defaults write net.dualscreen.legacydisplay keepAwake -bool NO` restores normal sleep.
+    private func beginDisplayActivity() {
+        guard awake == nil else { return }
         if UserDefaults.standard.object(forKey: "keepAwake") as? Bool ?? true {
             awake = ProcessInfo.processInfo.beginActivity(
-                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated, .latencyCritical],
                 reason: "DualScreen is showing another Mac's screen")
         }
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "DualScreen Display"
         window.delegate = self
         window.collectionBehavior = .fullScreenPrimary
@@ -136,15 +155,22 @@ final class CursorCoalescer: @unchecked Sendable {
         let controls = NSStackView(views: [hosts, address, port, action])
         controls.orientation = .horizontal
         controls.spacing = 8
+        transport.addItems(withTitles: [label("retina.tlsAlways"), label("retina.tlsCable")])
+        transport.selectItem(at: RetinaVideoViewer.announcesPlain ? 1 : 0)
+        transport.setAccessibilityLabel(label("retina.transport"))
+        transport.toolTip = label("retina.nextConnection")
+        transport.target = self
+        transport.action = #selector(changeTransport)
         let options = NSStackView(views: [maximum, vsync])
         options.orientation = .horizontal
         options.spacing = 16
-        let root = NSStackView(views: [controls, options, video, status])
+        let encryption = NSStackView(views: [NSTextField(labelWithString: label("retina.transport")), transport])
+        let root = NSStackView(views: [controls, options, encryption, colorProfiles.makeControls(), video, status])
         root.orientation = .vertical
         root.spacing = 10
         root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         window.contentView = root
-        window.minSize = NSSize(width: 540, height: 360)
+        window.minSize = NSSize(width: 540, height: 400)
         NSLayoutConstraint.activate([
             controls.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
             port.widthAnchor.constraint(equalToConstant: 72),
@@ -184,6 +210,7 @@ final class CursorCoalescer: @unchecked Sendable {
                 guard let self else { return }
                 self.autoConnect()
                 self.upgradeToCable()
+                self.reportBrightness()
                 if self.awake != nil, self.panel != nil, Date().timeIntervalSince(self.lastActivity) > 30 { self.declareActivity() }
             }
         }
@@ -240,10 +267,18 @@ final class CursorCoalescer: @unchecked Sendable {
     }
     @objc func selectDiscoveredHost() { address.stringValue = "" }
     @objc func changeQuality() { UserDefaults.standard.set(maximum.state == .on, forKey: "retina.maximum") }
+    @objc private func changeTransport() {
+        UserDefaults.standard.set(transport.indexOfSelectedItem == 1, forKey: RetinaVideoViewer.allowPlainKey)
+    }
+    private func cableRoute() -> RetinaCableRoute? {
+        guard let peer else { return nil }
+        return RetinaCableRoute.verified(local: peer.directLocalHost, peer: peer.directHost)
+    }
     @objc func changeVSync() {
         UserDefaults.standard.set(vsync.state == .on, forKey: "present.vsync")
-        panel?.surface.applyPresentMode()
-        surface.applyPresentMode()
+        sessionVSync = nil
+        panel?.surface.setSessionVSync(nil)
+        surface.setSessionVSync(nil)
     }
     @objc func toggle() {
         if endpoint != nil {
@@ -273,11 +308,12 @@ final class CursorCoalescer: @unchecked Sendable {
         }
         let session = UUID()
         let inbox = DisplayReceiver()
+        colorProfiles.send = nil
         token = session
         maximum.isEnabled = false
         pictureScreen = window.screen
         requested = maximum.state == .on
-        if requested && !RetinaPanel.supportsRGB10(on: pictureScreen) {
+        if requested && !RetinaPanel.supportsRGB10Rendering(on: pictureScreen) {
             stop()
             status.stringValue = label("retina.gpu")
             return
@@ -337,11 +373,22 @@ final class CursorCoalescer: @unchecked Sendable {
                     }
                 case .connected(let key):
                     self.linkSession = session
+                    self.beginDisplayActivity()
                     self.wasConnected = true
                     self.trusted.insert(key.base64EncodedString())
-                    try? TrustedDevices.save(self.trusted)
+                    do { try TrustedDevices.save(self.trusted) }
+                    catch { self.logRoute("Could not save paired device: " + error.localizedDescription) }
                     self.status.stringValue = label("state.connected")
+                    self.colorProfiles.send = { [weak self] state in
+                        guard let self, self.token == session else { return }
+                        let action = state.action ?? DisplayProfileControl.State(displayID: "", profiles: [],
+                            currentID: nil, isDefault: false, requestID: state.requestID,
+                            error: label("colorProfile.error.read")).action
+                        if let action { self.peer?.send(.controlMessage(action: action)) }
+                    }
+                    self.colorProfiles.refresh()
                     self.peer?.send(.controlMessage(action: "cursor.datagram.v1"))
+                    self.reportBrightness(force: true)
                     if self.requested {
                         self.status.stringValue = label("retina.wait")
                         self.peer?.send(.controlMessage(action: RetinaTicket.motionCopies))
@@ -353,9 +400,16 @@ final class CursorCoalescer: @unchecked Sendable {
                         self.peer?.send(.controlMessage(action: RetinaTicket.depth8))
                         // Plain TCP only on the cable: there AES-GCM is the receive bottleneck (9.6 vs 14 Gbit/s);
                         // over Wi-Fi the link is far slower than the cipher, so the picture stays encrypted for free.
-                        if RetinaVideoViewer.announcesPlain, self.connectedWired == true {
+                        self.announcedPipeWindow = false
+                        self.offeredPlain = RetinaVideoViewer.announcesPlain && self.cableRoute() != nil
+                        if self.offeredPlain {
                             self.peer?.send(.controlMessage(action: RetinaTicket.plain))
+                            // The sliding send window exists on the plain-TCP stream only; the host's ticket says
+                            // whether it runs it (".w").
+                            self.announcedPipeWindow = RetinaVideoViewer.announcesPipeWindow
+                            if self.announcedPipeWindow { self.peer?.send(.controlMessage(action: RetinaTicket.pipeWindow)) }
                         }
+                        if RetinaVideoViewer.announcesMotionV2 { self.peer?.send(.controlMessage(action: RetinaTicket.motionV2)) }
                         if RetinaVideoViewer.announcesPhoto { self.peer?.send(.controlMessage(action: RetinaTicket.photo)) }
                         if RetinaVideoViewer.announcesPhotoRank { self.peer?.send(.controlMessage(action: RetinaTicket.photoRank)) }
                         if RetinaVideoViewer.announcesChroma {
@@ -382,6 +436,9 @@ final class CursorCoalescer: @unchecked Sendable {
                     }
                     self.peer?.send(.decoderOffer(h264: true, hevc: VideoCodec.hevc.hardwareDecoder, bc7: false))
                 case .message(let frame):
+                    if case .controlMessage(let action) = frame.message, self.colorProfiles.send != nil {
+                        self.colorProfiles.receive(action)
+                    }
                     if case .controlMessage("retina.support.v2") = frame.message { self.retinaSupported = true }
                     if case .controlMessage("retina.mouse.allowed") = frame.message {
                         self.allowsViewerInput = true
@@ -391,6 +448,16 @@ final class CursorCoalescer: @unchecked Sendable {
                         self.remoteShape = (x, y, png)
                         (self.panel?.surface ?? self.surface).shape(png, hotX: x, hotY: y)
                     }
+                    if case .brightnessRequest(let level) = frame.message {
+                        let displayID = self.activeDisplayID
+                        self.brightnessWorker.set(level, display: displayID) { [weak self] actual in
+                            DispatchQueue.main.async {
+                                guard let self, self.token == session else { return }
+                                self.lastReportedBrightness = actual
+                                self.peer?.send(.controlMessage(action: RetinaHostReport.brightnessStateAction(actual)))
+                            }
+                        }
+                    }
                     if case .controlMessage(let action) = frame.message, self.requested {
                         if let report = RetinaHostReport(action: action) {
                             self.panel?.host(report)
@@ -398,14 +465,20 @@ final class CursorCoalescer: @unchecked Sendable {
                             RetinaPanel.hudMode = mode
                             self.panel?.showHUD()
                         } else if let enabled = RetinaHostReport.vsyncEnabled(action: action) {
-                            UserDefaults.standard.set(enabled, forKey: "present.vsync")
+                            self.sessionVSync = enabled
                             self.vsync.state = enabled ? .on : .off
-                            self.panel?.surface.applyPresentMode()
-                            self.surface.applyPresentMode()
+                            self.panel?.surface.setSessionVSync(enabled)
+                            self.surface.setSessionVSync(enabled)
                         }
                     }
                     if case .controlMessage(let action) = frame.message, self.requested,
                        let ticket = RetinaTicket(action: action), let host = self.peer?.directHost {
+                        let route = ticket.plain && self.offeredPlain ? self.cableRoute() : nil
+                        guard !ticket.plain || route != nil else {
+                            self.stop()
+                            self.status.stringValue = label("retina.tlsRequired")
+                            return
+                        }
                         // A second ticket is the host switching depth live: drop the old channel (stopped first, so
                         // its socket closing is not a failure) and keep the panel and its last picture up.
                         if let old = self.viewer {
@@ -416,9 +489,10 @@ final class CursorCoalescer: @unchecked Sendable {
                         // Frames and failures still queued from a replaced channel are ignored.
                         self.viewerSerial &+= 1
                         let serial = self.viewerSerial
-                        self.status.stringValue = "5120 × 2880 · " + (ticket.depth8 ? "RGB8" : "RGB10") + " · Display P3"
+                        self.status.stringValue = "5120 × 2880 · " + (ticket.depth8 ? "RGB8" : "RGB10") + " · Display P3 · " + (ticket.plain ? label("retina.unencrypted") : "TLS")
                         RetinaPanel.log(ISO8601DateFormatter().string(from: Date()) + " retina channel "
-                            + (ticket.depth8 ? "RGB8" : "RGB10") + " port \(ticket.port)\n")
+                            + (ticket.depth8 ? "RGB8" : "RGB10") + " port \(ticket.port)"
+                            + (self.announcedPipeWindow && ticket.pipeWindow ? " window" : "") + "\n")
                         // One Metal device + queue for the GPU decoder and the panel that draws its frames.
                         let metal = self.panel?.surface.metal ?? RetinaPanel.metal(for: self.pictureScreen)
                         let openPanel: () -> Void = { [weak self] in
@@ -426,9 +500,13 @@ final class CursorCoalescer: @unchecked Sendable {
                             self.declareActivity()
                             let peer = self.peer
                             self.panel = RetinaPanel(screen: self.pictureScreen, metal: metal, send: self.allowsViewerInput ? { peer?.send($0) } : nil) { [weak self] in self?.userStopped = true; self?.stop() }
+                            self.panel?.surface.setSessionVSync(self.sessionVSync)
                             if let (x, y, png) = self.remoteShape { self.panel?.surface.shape(png, hotX: x, hotY: y) }
                         }
-                        self.viewer = RetinaVideoViewer(host: host, localHost: self.peer?.directLocalHost, ticket: ticket, gpu: metal, stripCache: self.announcedStash, gpuLZ4: self.announcedGPULZ4, presentGPU: { [weak self] frame, bytes, route in
+                        self.viewer = RetinaVideoViewer(host: host, localHost: self.peer?.directLocalHost, ticket: ticket, plainRoute: route, gpu: metal, stripCache: self.announcedStash, gpuLZ4: self.announcedGPULZ4, pipeWindow: self.announcedPipeWindow, ackPhase: {
+                            RetinaVBlankClock.shared.noteActivity()
+                            return RetinaVBlankClock.shared.vblankMarginMicroseconds()
+                        }, presentGPU: { [weak self] frame, bytes, route in
                             guard let self, self.token == session, self.viewerSerial == serial else { return }
                             openPanel()
                             self.panel?.show(frame, bytes: bytes, route: route)
@@ -445,18 +523,26 @@ final class CursorCoalescer: @unchecked Sendable {
                         } })
                     }
                     if case .soundWireImage(48000, 2, let pcm) = frame.message {
-                        if self.audio == nil { self.audio = try? AudioPlayback() }
+                        if self.audio == nil && Date() >= self.audioRetryAfter {
+                            do { self.audio = try AudioPlayback() }
+                            catch {
+                                self.audioRetryAfter = Date().addingTimeInterval(5)
+                                self.status.stringValue = error.localizedDescription
+                            }
+                        }
                         self.audio?.play(pcm)
                     }
                     if case .healthBeat(0, let time) = frame.message {
                         self.peer?.send(.healthBeat(echo: time, sent: DispatchTime.now().uptimeNanoseconds / 1000))
                     }
                 case .ended(let error):
+                    self.colorProfiles.send = nil
                     self.token = UUID()
                     let retry = self.token
                     self.cursorCoalescer?.cancel()
                     self.cursorCoalescer = nil
                     self.closePicture()
+                    self.lastReportedBrightness = nil
                     self.peer = nil
                     self.audio = nil
                     self.surface.clear()
@@ -492,6 +578,12 @@ final class CursorCoalescer: @unchecked Sendable {
     }
     private var linkSession: UUID?
     private func closePicture() {
+        if let awake { ProcessInfo.processInfo.endActivity(awake); self.awake = nil }
+        if activityID != 0 { IOPMAssertionRelease(activityID); activityID = 0 }
+        offeredPlain = false
+        sessionVSync = nil
+        vsync.state = UserDefaults.standard.bool(forKey: "present.vsync") ? .on : .off
+        surface.setSessionVSync(nil)
         panel?.close()
         panel = nil
         viewer?.stop()
@@ -503,10 +595,12 @@ final class CursorCoalescer: @unchecked Sendable {
         surface.clear()
     }
     func stop() {
+        colorProfiles.send = nil
         token = UUID()
         cursorCoalescer?.cancel()
         cursorCoalescer = nil
         closePicture()
+        lastReportedBrightness = nil
         maximum.isEnabled = true
         endpoint = nil
         wasConnected = false

@@ -5,7 +5,7 @@ import simd
 /// 5K transmission quality mode (`retina.qualityMode` UserDefaults string; live-switchable on the host).
 /// The smart modes keep text, UI, and scrolling in native 5K lossless 4:4:4, and use
 /// YCoCg 4:2:2 or 4:2:0 for continuous-tone photo and video strips.
-public enum RetinaQualityMode: String, CaseIterable, Sendable {
+public enum RetinaQualityMode: String, CaseIterable, Codable, Sendable {
     /// 100% bit-exact lossless 4:4:4 RGB (10-bit or 8-bit) on every strip.
     case lossless444 = "lossless444"
     /// Native 5K lossless 4:4:4 on all text, UI, and scrolling; YCoCg 4:2:2 on video/photo strips.
@@ -644,12 +644,17 @@ public enum RetinaChroma {
 
     private static func decodeMasked(_ record: UnsafeRawBufferPointer, dst: UnsafeMutableRawPointer,
                                      prior: UnsafeRawPointer?) -> Bool {
-        guard let h = parseMaskedHeader(record), let prior else { return false }
+        guard let prior else { return false }
+        memcpy(dst, prior, RetinaFrame.stripBytes)
+        return decodeDirtyTiles(record, dst: dst)
+    }
+
+    /// Writes only the columns included in this record. Clean columns belong to the previous frame.
+    static func decodeDirtyTiles(_ record: UnsafeRawBufferPointer, dst: UnsafeMutableRawPointer) -> Bool {
+        guard let h = parseMaskedHeader(record) else { return false }
         let input = record.baseAddress!
         let out = dst.assumingMemoryBound(to: UInt32.self)
         let mask = UInt64(h.maskLo) | (UInt64(h.maskHi) << 32)
-        // Copy clean tiles directly from prior (full strip copy first, then overwrite dirty tiles).
-        memcpy(dst, prior, RetinaFrame.stripBytes)
 
         var dirtyCols = [Int]()
         dirtyCols.reserveCapacity(h.tileCount)

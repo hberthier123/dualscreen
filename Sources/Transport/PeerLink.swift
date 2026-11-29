@@ -45,6 +45,11 @@ public final class PeerLink {
     }
     private var cursorSequence: UInt64 = 0
     private var lastCursor: UInt64?
+    private var pace = LinkPace()
+    private var pointer: (@Sendable () -> PointerSample?)?
+    // Read from other threads (`takeCounts`). NSLock: this file is also built for the viewer's macOS 10.15.
+    private let countLock = NSLock()
+    private var tickCount = 0, pointerCount = 0
     public var directLocalHost: NWEndpoint.Host? {
         guard let udp = path as? UDPPath, case .hostPort(let host, _)? = udp.connection.currentPath?.localEndpoint else { return nil }
         return host
@@ -58,14 +63,35 @@ public final class PeerLink {
 
     /// Negotiated separately. A later pointer sample supersedes every earlier sample.
     public func sendCursor(x: Double, y: Double, visible: Bool) {
-        queue.async {
-            guard self.established, !self.closed else { return }
-            let message = Message.cursorPosition(x: x, y: y, visible: visible)
-            let envelope = MessageEnvelope(sequence: self.cursorSequence, timestamp: 0, message: message)
-            guard let data = try? envelope.encoded() else { return }
-            self.cursorSequence &+= 1
-            self.protectedSend(type: 3, body: data)
+        queue.async { self.cursorSend(x: x, y: y, visible: visible) }
+    }
+    private func cursorSend(x: Double, y: Double, visible: Bool) {
+        guard established, !closed else { return }
+        let message = Message.cursorPosition(x: x, y: y, visible: visible)
+        let envelope = MessageEnvelope(sequence: cursorSequence, timestamp: 0, message: message)
+        guard let data = try? envelope.encoded() else { return }
+        cursorSequence &+= 1
+        countLock.lock()
+        pointerCount += 1
+        countLock.unlock()
+        protectedSend(type: 3, body: data)
+    }
+
+    /// Reads the pointer on every tick of the link's timer, on the link's queue, and sends what `sample` returns:
+    /// no thread and no wake-up of its own (see `LinkPace`). nil stops it.
+    public func trackPointer(_ sample: (@Sendable () -> PointerSample?)?) {
+        queue.async { self.pointer = self.closed ? nil : sample }
+    }
+
+    /// Timer ticks and pointer datagrams since the last call (any thread).
+    public func takeCounts() -> (ticks: Int, pointers: Int) {
+        countLock.lock()
+        defer {
+            tickCount = 0
+            pointerCount = 0
+            countLock.unlock()
         }
+        return (tickCount, pointerCount)
     }
 
     public var isWired: Bool { path.wired }
@@ -76,7 +102,7 @@ public final class PeerLink {
             self.started = self.now
             self.lastAuth = self.started
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+            timer.schedule(deadline: .now(), repeating: Self.nanoseconds(self.pace.interval), leeway: Self.leeway)
             timer.setEventHandler { [weak self] in self?.tick() }
             self.timer = timer
             timer.resume()
@@ -163,11 +189,14 @@ public final class PeerLink {
 
     private func protectedSend(type: UInt8, body: Data) {
         guard let protection else { return }
-        do { raw(3, try protection.seal(Data([type]) + body)) } catch { finish("encryption failed") }
+        do { path.send(try protection.sealPacket(outerType: 3, innerType: type, body: body)) } catch { finish("encryption failed") }
     }
 
     private func tick() {
         guard !closed else { return }
+        countLock.lock()
+        tickCount += 1
+        countLock.unlock()
         if rendezvous && !ready {
             if now - started > 600 { finish("timed out") }
             return
@@ -179,8 +208,22 @@ public final class PeerLink {
             return
         }
         if now - lastSignal >= (established ? 0.25 : 0.15) { signal() }
-        if established { channel.tick(UInt32(truncatingIfNeeded: UInt64(now * 1000))) }
+        if established {
+            channel.tick(UInt32(truncatingIfNeeded: UInt64(now * 1000)))
+            if let sample = pointer?() {
+                if sample.moved { pace.moved(at: now) }
+                cursorSend(x: sample.x, y: sample.y, visible: sample.visible)
+            }
+        }
+        // Fast while something moves, slow at rest: the timer is this queue's only reason to wake up on its own.
+        if let timer, !closed,
+            let interval = pace.next(now: now, established: established, waiting: established ? channel.waiting : 0)
+        {
+            timer.schedule(deadline: .now() + interval, repeating: Self.nanoseconds(interval), leeway: Self.leeway)
+        }
     }
+    private static let leeway = DispatchTimeInterval.microseconds(250)
+    private static func nanoseconds(_ seconds: Double) -> DispatchTimeInterval { .nanoseconds(Int(seconds * 1e9)) }
 
     private func handle(_ packet: Data) {
         guard let type = packet.first else { return }
@@ -261,6 +304,7 @@ public final class PeerLink {
         closed = true
         timer?.cancel()
         timer = nil
+        pointer = nil
         path.cancel()
         event(.ended(reason))
     }

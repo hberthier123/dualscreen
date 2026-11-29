@@ -31,6 +31,7 @@ public struct FileTicket: Codable, Sendable {
     }
 }
 private let maxRecord = 4 * 1024 * 1024
+let maxFileListingBytes = maxRecord - 128
 private func send(_ data: Data, on connection: NWConnection) async throws {
     guard data.count > 0, data.count <= maxRecord else { throw FileFailure.invalidRequest }
     let header = withUnsafeBytes(of: UInt32(data.count).bigEndian) { Data($0) }
@@ -67,12 +68,15 @@ public final class FileServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "net.dualscreen.files")
     private var clients: [ObjectIdentifier: NWConnection] = [:]
     private var stopped = false
-    public init(root: URL, writable: Bool, ready: @escaping (FileTicket) -> Void) throws {
+    public init(root: URL, writable: Bool, failure: @escaping (Error) -> Void = { NSLog("DualScreen file listener: %@", $0.localizedDescription) }, ready: @escaping (FileTicket) -> Void) throws {
         let access = try FileRoot(url: root, writable: writable)
         ticket = FileTicket(writable: writable)
         listener = try NWListener(using: ticket.parameters())
         listener.service = .init(name: ticket.service, type: "_dualscreen-f._tcp")
-        listener.stateUpdateHandler = { [ticket] state in if case .ready = state { ready(ticket) } }
+        listener.stateUpdateHandler = { [ticket] state in
+            if case .ready = state { ready(ticket) }
+            if case .failed(let error) = state { failure(error) }
+        }
         listener.newConnectionHandler = { [weak self] conn in
             guard let self, !self.stopped, self.clients.count < 8 else {
                 conn.cancel()
@@ -122,6 +126,8 @@ public final class FileServer: @unchecked Sendable {
                             if temp && op == .create { staging.insert(path) }
                             if temp && [.remove, .replace, .rename].contains(op) { staging.remove(path) }
                             result = .filesReply(request: id, status: 0, content: value)
+                        } catch FileFailure.duplicate {
+                            result = .filesReply(request: id, status: 1, content: Data("conflict".utf8))
                         } catch { result = .filesReply(request: id, status: 1, content: Data()) }
                         let writeTimeout = DispatchWorkItem { conn.cancel() }
                         self.queue.asyncAfter(deadline: .now() + 20, execute: writeTimeout)
@@ -177,7 +183,7 @@ private final class FileConversation {
                 conn.cancel()
                 throw FileFailure.network
             }
-            guard status == 0 else { throw FileFailure.denied }
+            guard status == 0 else { throw data == Data("conflict".utf8) ? FileFailure.duplicate : FileFailure.denied }
             return data
         } onCancel: {
             conn.cancel()

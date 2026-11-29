@@ -32,6 +32,7 @@
     var pool: CVPixelBufferPool?
     var frame = 0
     var received = 0
+    var firstCapture: UInt64?, lastCapture: UInt64?
     var latencies = [Double]()
     var began = 0.0
     var skips = 0
@@ -88,7 +89,7 @@
             timer?.cancel()
             timer = nil
             encoder?.finish()
-            peer?.send(.controlMessage(action: "finish"))
+            peer?.send(.controlMessage(action: "finish." + String(skips)))
             return
         }
         guard let pool, let encoder else { return }
@@ -159,7 +160,8 @@
                     encodeQueue.async { forceKey = true }
                     return
                 }
-                if case .controlMessage("finish") = packet.message, !hosting {
+                if case .controlMessage(let action) = packet.message, !hosting, action.hasPrefix("finish."),
+                   let hostSkips = Int(action.dropFirst(7)), hostSkips >= 0 {
                     processing.async {
                         Task {
                             guard let writer, !latencies.isEmpty else { exit(6) }
@@ -169,9 +171,12 @@
                                 print(
                                     String(
                                         format:
-                                            "Synthetic 1080p source, %.0f s, %d decoded frames (%.2f fps). Capture-to-decode ms p50 %.2f, p95 %.2f, worst %.2f. Recorder drops %d.",
+                                            "Synthetic 1080p source, %.0f s, %d decoded frames (%.2f fps). Capture-to-decode ms p50 %.2f, p95 %.2f, worst %.2f. Host skips %d. Recorder drops %d.",
                                         duration, received, Double(received) / duration, sorted[(sorted.count - 1) / 2],
-                                        sorted[Int(Double(sorted.count - 1) * 0.95)], sorted.last!, dropped))
+                                        sorted[Int(Double(sorted.count - 1) * 0.95)], sorted.last!, hostSkips, dropped))
+                                guard let firstCapture, let lastCapture, lastCapture >= firstCapture,
+                                      Double(lastCapture - firstCapture) / 1e6 >= duration - 2,
+                                      received - dropped >= Int(duration * 24) else { exit(6) }
                                 exit(0)
                             } catch {
                                 print(error)
@@ -190,6 +195,8 @@
                                 if writer == nil { writer = try? MovieWriter(url: movieURL, gif: false) }
                                 writer?.append(
                                     pixel, time: CMTime(value: Int64(packet.timestamp), timescale: 1_000_000))
+                                if firstCapture == nil { firstCapture = packet.timestamp }
+                                lastCapture = packet.timestamp
                                 received += 1
                             }
                         } catch { peer?.send(.controlMessage(action: "keyframe")) }

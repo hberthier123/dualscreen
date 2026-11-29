@@ -58,17 +58,20 @@
     public final class RetinaGPUDecoder {
         typealias F = RetinaFrame
         private struct Command {
-            var strip: UInt32, mode: UInt32  // mode 0 = motion record, 1 = temporal residual
+            var strip: UInt32, mode: UInt32  // mode 0 = motion record, 1 = temporal residual, 2 = motion v2 (Tag 10)
             var dx: Int32, dy: Int32
             var movedLo: UInt32, movedHi: UInt32, dirtyLo: UInt32, dirtyHi: UInt32
-            var payload: UInt32, pad: UInt32  // payload offset in 32-bit words
+            var payload: UInt32, pad: UInt32  // payload offset in 32-bit words; mode 2: pad = splitInfo
         }
-        /// Pins of the two reference buffers, free staging slots, cancellation and GPU faults, under one condition
+        /// Pins of the reference buffers, free staging slots, cancellation and GPU faults, under one condition
         /// so `cancel()` can wake every wait.
         private final class Gate: @unchecked Sendable {
             private let condition = NSCondition()
-            private var held = [false, false], free: Int, cancelled = false, faulted = false
-            init(slots: Int) { free = slots }
+            private var held: [Bool], free: Int, cancelled = false, faulted = false
+            init(slots: Int, refCount: Int) {
+                held = [Bool](repeating: false, count: refCount)
+                free = slots
+            }
             private func ready() throws {
                 if cancelled { throw CancellationError() }
                 if faulted { throw VideoError.invalidFrame }
@@ -131,13 +134,16 @@
         /// Staging bytes reserved per strip.
         static let jobBytes = max(F.stripBytes + 256, (RetinaPhoto.regionBytes + 255) & ~255)
         private final class Staging {
-            let payload: MTLBuffer, commands: MTLBuffer, copies: MTLBuffer
+            var payload: MTLBuffer
+            let commands: MTLBuffer, copies: MTLBuffer
             let chunkDescs: MTLBuffer, horizontalDescs: MTLBuffer, chunkStatus: MTLBuffer
             init?(device: MTLDevice) {
                 let mode: MTLResourceOptions = RetinaGPUDecoder.managedStaging ? .storageModeManaged : .storageModeShared
-                // A strip takes at most a photo region (the largest job: `RetinaPhoto.regionBytes`, 4 KB over a raw strip).
+                // A strip takes at most a photo region (the largest job: `RetinaPhoto.regionBytes`, including the plane tables).
                 guard let p = device.makeBuffer(length: RetinaGPUDecoder.jobBytes * F.count, options: mode),
-                      let c = device.makeBuffer(length: F.count * MemoryLayout<Command>.stride + 32 * 256,
+                      // Every strip is in at most two command lists of a frame (a Tag 10 strip with residuals: its
+                      // unpack and its reconstruct), and every list of every batch starts 256-byte aligned.
+                      let c = device.makeBuffer(length: 2 * F.count * MemoryLayout<Command>.stride + 64 * 256,
                                                 options: .storageModeShared)
                 else { return nil }
                 guard let k = device.makeBuffer(length: 4 * F.count * MemoryLayout<Copy>.stride, options: .storageModeShared),
@@ -501,6 +507,8 @@
             constant uint W = 5120u, ROWS = 64u;
             // Whole-strip copies inside VRAM (carry, REUSE, STASH) with shader cores: the blit engine moved these at
             // ~22 GB/s on a Radeon Pro 570. source/target: 0 = prior frame, 1 = frame being built, 2 = strip stash.
+            // source 3 | rA << 8 (Tag 11, row-phase reuse): rows [0, rA) are the last rA rows of stash slot
+            // sourceIndex & 0xFFFF, rows [rA, 64) the first 64 - rA rows of stash slot sourceIndex >> 16.
             struct Copy { uint source; uint sourceIndex; uint target; uint targetIndex; };
             kernel void retina_copy(device const uint4* prior [[buffer(0)]], device uint4* dst [[buffer(1)]],
                                     device uint4* stash [[buffer(2)]], device const Copy* copies [[buffer(3)]],
@@ -508,7 +516,15 @@
                 const uint N = 5120u * 64u / 4u;
                 if (gid.x >= N) return;
                 Copy c = copies[gid.y];
-                uint4 v = c.source == 0u ? prior[c.sourceIndex * N + gid.x] : stash[c.sourceIndex * N + gid.x];
+                uint4 v;
+                if ((c.source & 0xFFu) == 3u) {
+                    // One load whose index is in range on either side of the phase.
+                    const uint shift = (c.source >> 8u) * (5120u / 4u);
+                    const bool tail = gid.x < shift;
+                    v = stash[(tail ? c.sourceIndex & 0xFFFFu : c.sourceIndex >> 16u) * N + (tail ? N - shift + gid.x : gid.x - shift)];
+                } else {
+                    v = c.source == 0u ? prior[c.sourceIndex * N + gid.x] : stash[c.sourceIndex * N + gid.x];
+                }
                 if (c.target == 1u) { dst[c.targetIndex * N + gid.x] = v; } else { stash[c.targetIndex * N + gid.x] = v; }
             }
             kernel void retina_reconstruct(device const uint* prior [[buffer(0)]], device uint4* dst [[buffer(1)]],
@@ -527,6 +543,12 @@
                 uint bit = 1u << (col & 31u);
                 bool moved = ((col < 32u ? c.movedLo : c.movedHi) & bit) != 0u;
                 bool dirty = ((col < 32u ? c.dirtyLo : c.dirtyHi) & bit) != 0u;
+                // Mode 2 (Tag 10): `pad` is the record's splitInfo. With a seam only the rows on its moving side
+                // shift (0x80 | y0: rows from y0 down, 0xC0 | y0: rows above y0); the others predict in place.
+                if (c.mode == 2u && c.pad != 0u) {
+                    const uint seam = c.pad & 0x3Fu;
+                    moved = moved && ((c.pad & 0x40u) != 0u ? y < seam : y >= seam);
+                }
                 int sx = int(x4 << 2u) + (moved ? c.dx : 0);
                 uint sy = uint(int(row) + (moved ? c.dy : 0));
                 uint4 value;
@@ -539,7 +561,10 @@
                 if (dirty) {
                     uint before = col < 32u ? popcount(c.dirtyLo & (bit - 1u))
                                             : popcount(c.dirtyLo) + popcount(c.dirtyHi & (bit - 1u));
-                    value += payload[pay4 + before * (ROWS * 32u) + y * 32u + (x4 & 31u)];
+                    const uint4 r = payload[pay4 + before * (ROWS * 32u) + y * 32u + (x4 & 31u)];
+                    // Tag 10 residuals are per-byte differences (no carry between the four bytes of a word).
+                    if (c.mode == 2u) { value = ((value & 0x7F7F7F7Fu) + (r & 0x7F7F7F7Fu)) ^ ((value ^ r) & 0x80808080u); }
+                    else { value += r; }
                 }
                 dst[at4] = value;
             }
@@ -615,14 +640,16 @@
                 const uint layout = c.mode & 15u;
                 const uint m8 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x00FF0000u : 0u);
                 const uint m10 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x0FF00000u : 0u);
-                const uint present = payload[c.base + 2u * b + 1u];
+                const uint wholePresent = payload[c.base + 2u * b + 1u]; // uniform across the barrier below
                 device uint4* dst4 = reinterpret_cast<device uint4*>(work + c.base + b * 2048u);
-                if (present == 0u) {
+                if (wholePresent == 0u) {
                     for (uint i = tid; i < 512u; i += 64u) dst4[i] = uint4(0u);
                     return;
                 }
-                uint at = c.base + payload[c.base + 2u * b] + tid;
-                \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 64u; }" })
+                const uint group = c.base + \(RetinaPhoto.groupTable)u + ((b * 64u + tid) / 4u) * 2u;
+                uint present = payload[group + 1u];
+                uint at = c.base + payload[group] + (tid & 3u);
+                \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 4u; }" })
                 uint t;
                 \(swaps)
                 threadgroup uint blk[64 * 33];
@@ -682,16 +709,17 @@
                 const uint layout = c.mode & 15u;
                 const uint m8 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x00FF0000u : 0u);
                 const uint m10 = ((c.mode & 16u) != 0u ? 0xFFu : 0u) | ((c.mode & 32u) != 0u ? 0x0FF00000u : 0u);
-                const uint k = (gid.y + 2u) * W + gid.x * 32u, block = k >> 11u;
+                const uint k = (gid.y + 2u) * W + gid.x * 32u;
                 const uint at4 = (c.strip * (W * ROWS) + k) / 4u;
                 const uint table = c.base;
-                const uint present = payload[table + 2u * block + 1u];
+                const uint group = table + \(RetinaPhoto.groupTable)u + (k / \(RetinaPhoto.groupPixels)u) * 2u;
+                const uint present = payload[group + 1u];
                 if (present == 0u) {
                     for (uint q = 0u; q < 8u; q++) dst[at4 + q] = uint4(0u);
                     return;
                 }
-                uint at = c.base + payload[table + 2u * block] + ((k & 2047u) >> 5u);
-                \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 64u; }" })
+                uint at = c.base + payload[group] + ((k >> 5u) & 3u);
+                \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 4u; }" })
                 uint t;
                 \(swaps)
                 if (layout == 2u) {
@@ -728,11 +756,12 @@
                     \(pixels("out4 + W / 4u") { "a\($0)" })
                 }
                 for (uint y = 2u; y < ROWS; y++) {
-                    const uint k = y * W + x0, block = k >> 11u;
-                    const uint present = payload[table + 2u * block + 1u];
+                    const uint k = y * W + x0;
+                    const uint group = table + \(RetinaPhoto.groupTable)u + (k / \(RetinaPhoto.groupPixels)u) * 2u;
+                    const uint present = payload[group + 1u];
                     if (present != 0u) {
-                        uint at = c.base + payload[table + 2u * block] + ((k & 2047u) >> 5u);
-                        \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 64u; }" })
+                        uint at = c.base + payload[group] + ((k >> 5u) & 3u);
+                        \(each { "uint w\($0) = 0u; if ((present & 0x\(String(UInt32(1) << UInt32($0), radix: 16))u) != 0u) { w\($0) = payload[at]; at += 4u; }" })
                         uint t;
                         \(swaps)
                         if (layout == 2u) {
@@ -1058,12 +1087,21 @@
         /// `retina.gpuCopyKernel` NO moves carry/REUSE/STASH strips with the blit engine instead (A/B).
         static let copyKernel = UserDefaults.standard.object(forKey: "retina.gpuCopyKernel") == nil
             || UserDefaults.standard.bool(forKey: "retina.gpuCopyKernel")
+        /// `decode` takes Tag 10 (bit-plane motion records with an optional split seam) and, with a strip stash,
+        /// Tag 11 (row-phase reuse): what a viewer announces `retina.motion-v2.v1` for. It does not depend on the
+        /// device: where the plane kernel is missing (`retina.gpuPhoto` NO) the residual blocks are decoded on the CPU.
+        public static let supportsMotionV2 = true
+        /// The two alternative paths, switchable per decoder so tests cover both (the defaults follow the settings).
+        var copyKernelEnabled = RetinaGPUDecoder.copyKernel
+        var motionPlanesOnCPU = false
+        var useChromaKernels = true
         private let frames: [MTLBuffer]
         private let probes: [MTLBuffer]?
         private let staging: [Staging]
         private let gate: Gate
-        private var stagingIndex = 0, current = 0
-        private var next: UInt64 = 0, lastMask: UInt64 = 0
+        private var stagingIndex = 0, current = 0, lastTarget = 0
+        private var staleMasks: [UInt64]
+        private var next: UInt64 = 0
         public private(set) var lastDecodeMilliseconds = 0.0
         /// Diagnostics: the command buffers of the last frame with their commit times (CACurrentMediaTime clock).
         public private(set) var lastBatches = [(command: MTLCommandBuffer, committed: Double, inflated: Double)]()
@@ -1097,10 +1135,12 @@
                   let function = library.makeFunction(name: "retina_reconstruct"),
                   let pipeline = try? device.makeComputePipelineState(function: function),
                   let copyFunction = library.makeFunction(name: "retina_copy"),
-                  let copyPipeline = try? device.makeComputePipelineState(function: copyFunction),
-                  let a = device.makeBuffer(length: F.pitch * F.height, options: .storageModePrivate),
-                  let b = device.makeBuffer(length: F.pitch * F.height, options: .storageModePrivate)
+                  let copyPipeline = try? device.makeComputePipelineState(function: copyFunction)
             else { return nil }
+            // Three private VRAM reference buffers (177 MB total): lets the presenter hold up to 2 VSync-paced
+            // decoded frames in its FIFO queue while frame n+2 decodes without stalling TCP ACKs.
+            let refBuffers = (0..<3).compactMap { _ in device.makeBuffer(length: F.pitch * F.height, options: .storageModePrivate) }
+            guard refBuffers.count == 3 else { return nil }
             // Two slots: LZ4 of frame n can run while frame n-1's upload is still on the GPU (118 MB shared).
             let slots = (0..<2).compactMap { _ in Staging(device: device) }
             guard slots.count == 2 else { return nil }
@@ -1165,19 +1205,107 @@
                 horizontalPipeline = nil
                 compressed = nil
             }
-            frames = [a, b]
+            frames = refBuffers
+            staleMasks = [UInt64](repeating: F.fullMask, count: refBuffers.count)
             staging = slots
-            gate = Gate(slots: slots.count)
+            gate = Gate(slots: slots.count, refCount: refBuffers.count)
             if RetinaProbe.enabled {
                 let probeBytes = 32 * RetinaProbe.block * 4
-                probes = (0..<2).compactMap { _ in device.makeBuffer(length: probeBytes, options: .storageModeShared) }
+                probes = (0..<refBuffers.count).compactMap { _ in device.makeBuffer(length: probeBytes, options: .storageModeShared) }
             } else {
                 probes = nil
             }
         }
 
-        private enum Kind { case raw, plain, horizontal, temporal, motion, photo, planes, chromaCPU, chromaPlanes }
-        private struct Job { let strip: Int; let data: Data; let kind: Kind; let offset: Int; let expected: Int }
+        /// The TLS reader can expand photo records as they arrive. Each writes to a disjoint range
+        /// in one spare Metal buffer. Once complete, the buffer takes a slot in the normal GPU ring.
+        final class IncomingPhotoPlanes: @unchecked Sendable {
+            private let buffer: MTLBuffer
+            private let owner: RetinaGPUDecoder
+            private let mask: UInt64
+            private var lengths = [Int](repeating: 0, count: F.count)
+            private let work = DispatchGroup()
+            private let lengthLock = NSLock()
+            private var transferred = false
+
+            fileprivate init(owner: RetinaGPUDecoder, buffer: MTLBuffer, mask: UInt64) {
+                self.owner = owner
+                self.buffer = buffer
+                self.mask = mask
+            }
+
+            // The connection queue submits each record once in wire order. Adjacent records use different workers and write
+            // disjoint regions. finish() joins only the jobs belonging to this frame.
+            func append(_ strip: Data, at ordinal: Int) {
+                guard (0..<F.count).contains(ordinal), Self.eligible(strip) else { return }
+                let worker = owner.incomingWorkers[ordinal % owner.incomingWorkers.count]
+                worker.async(group: work) {
+                    let destination = self.buffer.contents() + ordinal * RetinaGPUDecoder.jobBytes
+                    let length = strip.withUnsafeBytes { RetinaPhoto.unpack($0, region: destination) } ?? 0
+                    self.lengthLock.lock()
+                    self.lengths[ordinal] = length
+                    self.lengthLock.unlock()
+                }
+            }
+
+            fileprivate static func eligible(_ strip: Data) -> Bool {
+                strip.count >= 32 << 10 && strip.count < F.stripBytes && strip.first == RetinaPhoto.tag
+            }
+
+            fileprivate func finish(for mask: UInt64, replacing payload: inout MTLBuffer) -> [Int] {
+                guard self.mask == mask else { return [] }
+                work.wait()
+                let retired = payload
+                payload = buffer
+                transferred = true
+                owner.recycleIncoming(retired)
+                return lengths
+            }
+
+            deinit {
+                if !transferred { owner.recycleIncoming(buffer) }
+            }
+        }
+
+        private let incomingWorkers = (0..<2).map {
+            DispatchQueue(label: "net.dualscreen.retina.photoPlanes.\($0)", qos: .userInitiated)
+        }
+        private let incomingLock = NSLock()
+        private var sparePayload: MTLBuffer?
+        private var spareAllocated = false
+
+        private func recycleIncoming(_ buffer: MTLBuffer) {
+            incomingLock.lock()
+            sparePayload = buffer
+            incomingLock.unlock()
+        }
+
+        func incomingPhotoPlanes(for first: Data, mask: UInt64) -> IncomingPhotoPlanes? {
+            guard photoPipeline != nil, !Self.managedStaging, mask.nonzeroBitCount >= Self.batchThreshold,
+                  IncomingPhotoPlanes.eligible(first) else { return nil }
+            incomingLock.lock()
+            defer { incomingLock.unlock() }
+            if let sparePayload {
+                self.sparePayload = nil
+                return IncomingPhotoPlanes(owner: self, buffer: sparePayload, mask: mask)
+            }
+            // A frame can still own the spare. In that case use the regular decode instead of waiting.
+            guard !spareAllocated, let buffer = device.makeBuffer(length: Self.jobBytes * F.count,
+                                                                   options: .storageModeShared) else { return nil }
+            spareAllocated = true
+            return IncomingPhotoPlanes(owner: self, buffer: buffer, mask: mask)
+        }
+
+        private enum Kind {
+            case raw, plain, horizontal, temporal, motion, photo, planes, chromaCPU, chromaDirtyCPU, chromaPlanes
+            /// Tag 10 residual blocks: as bit planes for `retina_chroma_unpack`, or decoded on the CPU.
+            case motionPlanes, motionWords
+        }
+        private struct Job {
+            let strip: Int; let data: Data; let kind: Kind; let offset: Int; let expected: Int
+            /// Residual blocks of a Tag 10 record (`motionPlanes`, `motionWords`).
+            var blocks = 0
+        }
         /// Frames with at least `batchThreshold` CPU jobs are split into `batchCount` command buffers
         /// (`defaults write <app> retina.gpuBatches -int 1` turns batching off).
         static let batchOverride = UserDefaults.standard.integer(forKey: "retina.gpuBatches")
@@ -1203,7 +1331,7 @@
         /// buffer, 4 workers.
         /// `used[job]` receives the bytes a `.planes` job wrote (its region for the photo kernel).
         private static func inflate(jobs: [Job], range: Range<Int>, into base: UnsafeMutableRawPointer,
-                                    used: UnsafeMutablePointer<Int>) throws {
+                                    used: UnsafeMutablePointer<Int>, incoming: [Int], mask: UInt64) throws {
             guard !range.isEmpty else { return }
             let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, range.count, Self.workerCap))
             let failure = NSLock()
@@ -1211,6 +1339,15 @@
             DispatchQueue.concurrentPerform(iterations: workers) { worker in
                 for index in stride(from: range.lowerBound + worker, to: range.upperBound, by: workers) {
                     let job = jobs[index], out = base + job.offset
+                    if !incoming.isEmpty, job.kind == .planes {
+                        let ordinal = (mask & ((1 << UInt64(job.strip)) - 1)).nonzeroBitCount
+                        // Other codecs use variable-size staging regions. A mixed frame may put
+                        // this job at a different offset. In that case expand it normally.
+                        if job.offset == ordinal * Self.jobBytes, incoming[ordinal] > 0 {
+                            used[index] = incoming[ordinal]
+                            continue
+                        }
+                    }
                     let ok = job.data.withUnsafeBytes { raw -> Bool in
                         let input = raw.bindMemory(to: UInt8.self).baseAddress!
                         switch job.kind {
@@ -1220,12 +1357,20 @@
                         case .motion:
                             return compression_decode_buffer(out.assumingMemoryBound(to: UInt8.self), job.expected + 1,
                                                              input + 21, raw.count - 21, nil, COMPRESSION_LZ4) == job.expected
+                        case .motionPlanes:
+                            guard let bytes = RetinaMotion.unpackV2(raw, blocks: job.blocks, region: out) else { return false }
+                            used[index] = bytes
+                            return true
+                        case .motionWords:
+                            return RetinaMotion.differencesV2(raw, blocks: job.blocks, words: out)
                         case .photo:
                             return RetinaPhoto.decode(raw, dst: out, writeOnly: true)
                         case .planes:
                             guard let bytes = RetinaPhoto.unpack(raw, region: out) else { return false }
                             used[index] = bytes
                             return true
+                        case .chromaDirtyCPU:
+                            return RetinaChroma.decodeDirtyTiles(raw, dst: out)
                         case .chromaCPU:
                             return RetinaChroma.decode(raw, dst: out)
                         case .chromaPlanes:
@@ -1260,10 +1405,15 @@
         public func cancel() { gate.cancel() }
 
         public func decode(_ frame: RetinaFrame) throws -> RetinaGPUFrame {
+            try decode(frame, incoming: nil)
+        }
+
+        func decode(_ frame: RetinaFrame, incoming: IncomingPhotoPlanes?) throws -> RetinaGPUFrame {
             let start = DispatchTime.now().uptimeNanoseconds
             guard frame.number == next, next > 0 || frame.mask == F.fullMask else { throw VideoError.invalidFrame }
             // Every upload and kernel command names the CPU job that fills its staging bytes (-1: none needed).
             var jobs = [Job](), uploads = [(strip: Int, offset: Int, job: Int)](), commands = [Command](), commandJob = [Int]()
+            var partialUploads = [Int: UInt64]()
             var photoCommands = [PhotoCommand](), photoJob = [Int]()
             var chroma422Commands = [ChromaCommand](), chroma422Job = [Int]()
             var chroma420Commands = [ChromaCommand](), chroma420Job = [Int]()
@@ -1271,6 +1421,10 @@
             let columns = F.width / 128, valid: UInt64 = (1 << UInt64(F.width / 128)) - 1
             var records = frame.strips.makeIterator()
             var reuses = [(strip: Int, slot: Int)](), stashes = [(strip: Int, slot: Int)]()
+            var phases = [(strip: Int, rA: Int, slotA: Int, slotB: Int)]()
+            // Tag 10 strips, apart from Tag 4's: their residuals are unpacked by a kernel into another buffer.
+            var v2Commands = [Command](), v2Job = [Int]()
+            let planesOnGPU = chromaPipeline != nil && chromaWork != nil && !motionPlanesOnCPU
             var chunked = [(strip: Int, data: Data, filter: UInt8, chunks: [(offset: Int, size: Int)])]()
             var stashed = Set<Int>(), reused = Set<Int>()
             for i in 0..<F.count where frame.mask & (1 << UInt64(i)) != 0 {
@@ -1291,6 +1445,16 @@
                     guard slot < cacheValid.count, cacheValid[slot] else { throw VideoError.invalidFrame }
                     reused.insert(slot)
                     reuses.append((i, slot))
+                    continue
+                }
+                if strip.count < F.stripBytes, strip[strip.startIndex] == RetinaStripCache.phaseReuseTag {
+                    // Same acceptance rules as RetinaDecoder (a slot stashed by this frame is refused below).
+                    guard cache != nil, let p = strip.withUnsafeBytes({ RetinaStripCache.parsePhaseReuse($0) }),
+                          p.slotA < cacheValid.count, p.slotB < cacheValid.count, cacheValid[p.slotA], cacheValid[p.slotB]
+                    else { throw VideoError.invalidFrame }
+                    reused.insert(p.slotA)
+                    reused.insert(p.slotB)
+                    phases.append((i, p.rA, p.slotA, p.slotB))
                     continue
                 }
                 if strip.count < F.stripBytes, strip[strip.startIndex] == RetinaChunked.tag {
@@ -1334,6 +1498,26 @@
                     }
                     continue
                 }
+                if tag == RetinaMotion.v2Tag {
+                    guard next > 0, let h = strip.withUnsafeBytes({ RetinaMotion.fieldsV2($0, index: i) })
+                    else { throw VideoError.invalidFrame }
+                    v2Commands.append(Command(strip: UInt32(i), mode: 2, dx: Int32(h.dx), dy: Int32(h.dy),
+                                              movedLo: UInt32(truncatingIfNeeded: h.moved), movedHi: UInt32(truncatingIfNeeded: h.moved >> 32),
+                                              dirtyLo: UInt32(truncatingIfNeeded: h.dirty), dirtyHi: UInt32(truncatingIfNeeded: h.dirty >> 32),
+                                              payload: UInt32(offset / 4), pad: UInt32(h.splitInfo)))
+                    v2Job.append(h.blocks > 0 ? jobs.count : -1)
+                    if h.blocks > 0 {
+                        // Either way the differences end up as `blocks` * 2048 words at this offset of the buffer the
+                        // kernel reads: 128 x 64 words per dirty tile, the layout of Tag 4's residuals.
+                        let words = h.blocks * RetinaMotion.blockWords * 4
+                        let bytes = planesOnGPU ? RetinaMotion.regionBytesV2(blocks: h.blocks) : words
+                        jobs.append(Job(strip: i, data: strip, kind: planesOnGPU ? .motionPlanes : .motionWords, offset: offset,
+                                        expected: bytes, blocks: h.blocks))
+                        offset += (bytes + 511) & ~255
+                    }
+                    continue
+                }
+                // Anything else (a tag this decoder does not know) is refused before any work is committed.
                 guard strip.count > 1,
                       tag == 1 || tag == 2 || (tag == 3 && next > 0) || tag == RetinaPhoto.tag || tag == RetinaChroma.tag
                 else { throw VideoError.invalidFrame }
@@ -1342,7 +1526,7 @@
                     guard RetinaChroma.supportsMode(mode) else { throw VideoError.invalidFrame }
                     let is420 = (mode & 1) != 0
                     let isMasked = (mode & RetinaChroma.tileMaskedBit) != 0
-                    if chromaPipeline != nil {
+                    if useChromaKernels && chromaPipeline != nil {
                         let cmd: ChromaCommand
                         let expected: Int
                         if isMasked {
@@ -1374,9 +1558,14 @@
                         jobs.append(Job(strip: i, data: strip, kind: .chromaPlanes, offset: offset, expected: expected))
                         offset += Self.jobBytes
                     } else {
-                        guard !isMasked else { throw VideoError.invalidFrame }
+                        if isMasked {
+                            guard next > 0, let header = strip.withUnsafeBytes({ RetinaChroma.parseMaskedHeader($0) })
+                            else { throw VideoError.invalidFrame }
+                            partialUploads[jobs.count] = UInt64(header.maskLo) | UInt64(header.maskHi) << 32
+                        }
                         uploads.append((i, offset, jobs.count))
-                        jobs.append(Job(strip: i, data: strip, kind: .chromaCPU, offset: offset, expected: F.stripBytes))
+                        jobs.append(Job(strip: i, data: strip, kind: isMasked ? .chromaDirtyCPU : .chromaCPU,
+                                        offset: offset, expected: F.stripBytes))
                         offset += F.stripBytes + 256
                     }
                     continue
@@ -1433,7 +1622,8 @@
             try gate.takeSlot()
             // Slots are reused in commit order; command buffers on one queue complete in that order too.
             let slot = staging[stagingIndex]
-            let target = current, source = current ^ 1
+            let lengths = incoming?.finish(for: frame.mask, replacing: &slot.payload) ?? []
+            let target = current, source = lastTarget
             let dst = frames[target], prior = frames[source]
             var pinned = false, finished = false
             var last: MTLCommandBuffer?
@@ -1463,7 +1653,7 @@
             lastBatches.removeAll(keepingCapacity: true)
             for batch in 0..<batches {
                 let range = (batch * jobs.count / batches)..<((batch + 1) * jobs.count / batches)
-                try Self.inflate(jobs: jobs, range: range, into: base, used: used)
+                try Self.inflate(jobs: jobs, range: range, into: base, used: used, incoming: lengths, mask: frame.mask)
                 if Self.managedStaging, !range.isEmpty {
                     let lo = jobs[range.lowerBound].offset
                     let hi = jobs[range.upperBound - 1].offset + jobs[range.upperBound - 1].expected
@@ -1477,13 +1667,16 @@
                     pinned = true
                 }
                 guard let command = queue.makeCommandBuffer() else { throw VideoError.invalidFrame }
-                let carry: UInt64 = batch == 0 && next > 0 ? lastMask & ~frame.mask : 0
+                let carry: UInt64 = batch == 0 && next > 0 ? staleMasks[target] & ~frame.mask : 0
                 let batchUploads = uploads.filter { range.contains($0.job) }
                 let batchCommandIndices = commands.indices.filter {
                     range.contains(commandJob[$0]) || (batch == 0 && commandJob[$0] < 0)
                 }
                 let batchCommands = batchCommandIndices.map { commands[$0] }
                 let batchCommandJobs = batchCommandIndices.map { commandJob[$0] }.filter { $0 >= 0 }
+                let batchV2Indices = v2Commands.indices.filter { range.contains(v2Job[$0]) || (batch == 0 && v2Job[$0] < 0) }
+                let batchV2 = batchV2Indices.map { v2Commands[$0] }
+                let batchV2Jobs = batchV2Indices.map { v2Job[$0] }.filter { $0 >= 0 }
                 let batchPhoto = photoCommands.indices.filter { range.contains(photoJob[$0]) }
                 let batchChroma422 = chroma422Commands.indices.filter { range.contains(chroma422Job[$0]) }
                 let batchChroma420 = chroma420Commands.indices.filter { range.contains(chroma420Job[$0]) }
@@ -1495,9 +1688,17 @@
                         copies.append(Copy(source: 0, sourceIndex: UInt32(i), target: 1, targetIndex: UInt32(i)))
                     }
                     for r in reuses { copies.append(Copy(source: 2, sourceIndex: UInt32(r.slot), target: 1, targetIndex: UInt32(r.strip))) }
+                    if copyKernelEnabled {
+                        for p in phases {
+                            copies.append(Copy(source: 3 | UInt32(p.rA) << 8, sourceIndex: UInt32(p.slotA) | UInt32(p.slotB) << 16,
+                                               target: 1, targetIndex: UInt32(p.strip)))
+                        }
+                    }
                     for s in stashes { copies.append(Copy(source: 0, sourceIndex: UInt32(s.strip), target: 2, targetIndex: UInt32(s.slot))) }
                 }
-                let kernelCopies = Self.copyKernel && !copies.isEmpty
+                let kernelCopies = copyKernelEnabled && !copies.isEmpty
+                // Without the copy kernel a row-phase reuse is two blits (its two row ranges).
+                let phaseBlits = batch == 0 && !copyKernelEnabled ? phases : []
                 // A missing encoder must fail the frame: committing half the work would corrupt every later frame.
                 let chunkWork = batch == 0 && !descs.isEmpty
                 if chunkWork {
@@ -1509,13 +1710,13 @@
                     memset(slot.chunkStatus.contents(), 0xFF, descs.count * 4)
                 }
                 // Residual inputs of this batch's kernel commands (motion tiles, temporal strips) go to VRAM by DMA.
-                let mirrored = mirror != nil ? batchCommandJobs : []
+                let mirrored = mirror != nil ? batchCommandJobs + (planesOnGPU ? [] : batchV2Jobs) : []
                 // Photo regions are read by their kernel straight from staging (each word once): copying them to the
                 // VRAM mirror first took the full frame from 7.9 to 12.1 ms on the Radeon Pro 570. Only the tables of
                 // codes of rank-word strips go to VRAM, because every pixel reads them three times.
                 let rankedPhoto = batchPhoto.filter { photoCommands[$0].mode & 15 == 3 }
                 if (!kernelCopies && !copies.isEmpty) || !batchUploads.isEmpty || chunkWork || !mirrored.isEmpty
-                    || !rankedPhoto.isEmpty {
+                    || !rankedPhoto.isEmpty || !phaseBlits.isEmpty {
                     guard let blit = command.makeBlitCommandEncoder() else { throw VideoError.invalidFrame }
                     if let mirror {
                         for j in mirrored {
@@ -1542,9 +1743,34 @@
                                       size: F.stripBytes)
                         }
                     }
+                    if let cache {
+                        for p in phaseBlits {
+                            let head = p.rA * F.pitch
+                            blit.copy(from: cache, sourceOffset: (p.slotA + 1) * F.stripBytes - head, to: dst,
+                                      destinationOffset: p.strip * F.stripBytes, size: head)
+                            blit.copy(from: cache, sourceOffset: p.slotB * F.stripBytes, to: dst,
+                                      destinationOffset: p.strip * F.stripBytes + head, size: F.stripBytes - head)
+                        }
+                    }
                     for u in batchUploads {
-                        blit.copy(from: slot.payload, sourceOffset: u.offset, to: dst,
-                                  destinationOffset: u.strip * F.stripBytes, size: F.stripBytes)
+                        let targetOffset = u.strip * F.stripBytes
+                        guard var mask = partialUploads[u.job] else {
+                            blit.copy(from: slot.payload, sourceOffset: u.offset, to: dst,
+                                      destinationOffset: targetOffset, size: F.stripBytes)
+                            continue
+                        }
+                        blit.copy(from: prior, sourceOffset: targetOffset, to: dst, destinationOffset: targetOffset, size: F.stripBytes)
+                        while mask != 0 {
+                            let column = mask.trailingZeroBitCount
+                            let run = (~(mask >> column)).trailingZeroBitCount
+                            let width = run * 128 * 4
+                            for row in 0..<F.rows {
+                                let start = row * F.pitch + column * 128 * 4
+                                blit.copy(from: slot.payload, sourceOffset: u.offset + start, to: dst,
+                                          destinationOffset: targetOffset + start, size: width)
+                            }
+                            mask &= ~(((UInt64(1) << run) - 1) << column)
+                        }
                     }
                     blit.endEncoding()
                 }
@@ -1555,7 +1781,8 @@
                 let hasPhotoCompute = !batchPhoto.isEmpty && photoPipeline != nil && photoCodes != nil && chromaWork != nil
                 let hasChroma422 = !batchChroma422.isEmpty && chromaPipeline != nil && chromaWork != nil
                 let hasChroma420 = !batchChroma420.isEmpty && chromaPipeline != nil && chromaWork != nil
-                if kernelCopies || hasChunkCompute || !batchCommands.isEmpty || hasPhotoCompute || hasChroma422 || hasChroma420 {
+                if kernelCopies || hasChunkCompute || !batchCommands.isEmpty || !batchV2.isEmpty || hasPhotoCompute
+                    || hasChroma422 || hasChroma420 {
                     guard let enc = command.makeComputeCommandEncoder() else { throw VideoError.invalidFrame }
                     if kernelCopies {
                         copies.withUnsafeBytes { memcpy(slot.copies.contents(), $0.baseAddress!, $0.count) }
@@ -1611,6 +1838,45 @@
                         enc.dispatchThreadgroups(MTLSize(width: F.width / 4 / 64, height: F.rows / 4, depth: batchCommands.count),
                                                  threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
                         commandOffset += (batchCommands.count * stride + 255) / 256 * 256
+                    }
+                    if !batchV2.isEmpty {
+                        // Tag 10: the plane kernel of the chroma path turns each record's residual blocks into
+                        // differences in VRAM (the CPU ran only the plane coder), in the layout the reconstruct
+                        // kernel reads; then one reconstruct pass over these strips, as for Tag 4.
+                        var residuals = mirror ?? slot.payload
+                        if planesOnGPU, let chromaPipeline, let chromaWork {
+                            residuals = chromaWork
+                            if !batchV2Jobs.isEmpty {
+                                let stride = MemoryLayout<ChromaCommand>.stride
+                                let cmds = batchV2Jobs.map {
+                                    ChromaCommand(strip: UInt32(jobs[$0].strip), base: UInt32(jobs[$0].offset / 4), mode: 0,
+                                                  blockCount: UInt32(jobs[$0].blocks), maskLo: 0, maskHi: 0, tileCount: 0, tableOff: 0)
+                                }
+                                let maxBlocks = Int(cmds.reduce(UInt32(0)) { max($0, $1.blockCount) })
+                                _ = cmds.withUnsafeBytes {
+                                    memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
+                                }
+                                enc.setComputePipelineState(chromaPipeline.unpack)
+                                enc.setBuffer(slot.payload, offset: 0, index: 0)
+                                enc.setBuffer(chromaWork, offset: 0, index: 1)
+                                enc.setBuffer(slot.commands, offset: commandOffset, index: 2)
+                                enc.dispatchThreadgroups(MTLSize(width: maxBlocks, height: cmds.count, depth: 1),
+                                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                                commandOffset += (cmds.count * stride + 255) / 256 * 256
+                            }
+                        }
+                        let stride = MemoryLayout<Command>.stride
+                        batchV2.withUnsafeBytes {
+                            memcpy(slot.commands.contents() + commandOffset, $0.baseAddress!, $0.count)
+                        }
+                        enc.setComputePipelineState(pipeline)
+                        enc.setBuffer(prior, offset: 0, index: 0)
+                        enc.setBuffer(dst, offset: 0, index: 1)
+                        enc.setBuffer(residuals, offset: 0, index: 2)
+                        enc.setBuffer(slot.commands, offset: commandOffset, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: F.width / 4 / 64, height: F.rows / 4, depth: batchV2.count),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
+                        commandOffset += (batchV2.count * stride + 255) / 256 * 256
                     }
                     if hasPhotoCompute, let photoPipeline, let photoCodes, let photoWork = chromaWork {
                         let stride = MemoryLayout<PhotoCommand>.stride
@@ -1745,8 +2011,10 @@
             guard let command = last else { throw VideoError.invalidFrame }
             for s in stashes { cacheValid[s.slot] = true }
             stagingIndex = (stagingIndex + 1) % staging.count
-            lastMask = frame.mask
-            current ^= 1
+            staleMasks[target] = 0
+            for i in 0..<frames.count where i != target { staleMasks[i] |= frame.mask }
+            lastTarget = target
+            current = (current + 1) % frames.count
             let number = next
             next &+= 1
             lastDecodeMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6

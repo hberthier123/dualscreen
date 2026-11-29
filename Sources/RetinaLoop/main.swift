@@ -129,7 +129,7 @@ func scenario(_ name: String, done: @escaping () -> Void) {
     let run = Run()
     var viewer: RetinaVideoViewer?
     var host: RetinaVideoHost?
-    host = try! RetinaVideoHost(motionCopies: true, stripCache: useStash, gpuLZ4: useChunks, plain: usePlain, photo: usePhoto, photoRank: useRank, offer: { ticket in
+    host = try! RetinaVideoHost(motionCopies: true, stripCache: useStash, gpuLZ4: useChunks, plainRoute: usePlain ? .loopback : nil, photo: usePhoto, photoRank: useRank, offer: { ticket in
         DispatchQueue.main.async {
             let drawGPU: @MainActor (RetinaGPUFrame, Int, String) -> Void = { frame, _, _ in
                 // Like the panel: draw the frame on the shared queue, keep it until the next one replaces it.
@@ -143,7 +143,7 @@ func scenario(_ name: String, done: @escaping () -> Void) {
                 shownGPU = frame
             }
             let metal: (device: MTLDevice, queue: MTLCommandQueue)? = useGPU ? (device, metalQueue) : nil
-            viewer = RetinaVideoViewer(host: "127.0.0.1", ticket: ticket, gpu: metal, stripCache: useStash && useGPU, gpuLZ4: useChunks && useGPU, presentGPU: useGPU ? drawGPU : nil,
+            viewer = RetinaVideoViewer(host: "127.0.0.1", ticket: ticket, plainRoute: .loopback, gpu: metal, stripCache: useStash && useGPU, gpuLZ4: useChunks && useGPU, presentGPU: useGPU ? drawGPU : nil,
                                        present: { px, _, _ in
                 run.record(readId(px), at: CACurrentMediaTime())
             }, failure: { e in print("viewer:", e) })

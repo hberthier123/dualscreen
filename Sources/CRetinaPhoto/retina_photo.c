@@ -1,7 +1,7 @@
 #include "retina_photo.h"
 #include "bitshuffle_internals.h"
 #include <string.h>
-#if defined(__BMI2__) || defined(__AVX2__)
+#if defined(__SSE2__) || defined(__SSSE3__) || defined(__BMI2__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 #if defined(__ARM_NEON)
@@ -70,7 +70,12 @@ static void residual(const px *s, uint32_t *r, size_t k, size_t n, size_t width,
         uint32_t cur = s[k + i], left = k + i ? s[k + i - 1] : 0;
         r[i] = layout == 1 ? zig8(fold8(sub8(cur, left), m)) : layout == 2 ? split10(sub10(cur, left), m10) : zig10(sub10(cur, left));
     }
-    const px *cur = s + k, *up = s + k - width;
+    if (i == n) return;
+    k += i;
+    r += i;
+    n -= i;
+    i = 0;
+    const px *cur = s + k, *up = s + (k - width);
     if (layout == 1 && m) { for (; i < n; i++) r[i] = zig8(fold8(sub8(cur[i], up[i]), m)); }
     else if (layout == 1) { for (; i < n; i++) r[i] = zig8(sub8(cur[i], up[i])); }
     else if (layout == 2 && m10) { for (; i < n; i++) r[i] = split10(sub10(cur[i], up[i]), m10); }
@@ -87,6 +92,11 @@ static void restore(const uint32_t *r, px *d, size_t k, size_t n, size_t width, 
         *left = layout == 1 ? add8(*left, unfold8(unzig8(r[i]), m)) : add10(*left, layout == 2 ? join10(r[i], m10) : unzig10(r[i]));
         d[k + i] = *left;
     }
+    if (i == n) return;
+    k += i;
+    r += i;
+    n -= i;
+    i = 0;
     if (width >= BLOCK) {
         // The row above lies at least a block behind: the words being written never feed this block's own sums.
         px *restrict cur = d + k;
@@ -104,20 +114,27 @@ static void restore(const uint32_t *r, px *d, size_t k, size_t n, size_t width, 
     }
 }
 
-// Finished pixels (n a multiple of 8 on the fast path) into the strip. With AVX2 and a 32-byte aligned destination the
-// stores bypass the cache: the strip is 1.3 MB of memory the decoding core never reads again, so pulling it into
-// the cache first only costs memory bandwidth.
-static inline void emit(px *dst, const uint32_t *src, size_t n, int stream) {
+// Stream aligned, write-only rows on x86. The packed source can start at any byte in a record.
+static inline void emit(px *dst, const void *src, size_t n, int stream) {
 #if defined(__AVX2__)
     if (stream && ((uintptr_t)dst & 31) == 0 && (n & 7) == 0) {
-        for (size_t j = 0; j < n; j += 8) _mm256_stream_si256((__m256i *)(dst + j), _mm256_loadu_si256((const __m256i *)(src + j)));
+        const uint8_t *bytes = src;
+        for (size_t j = 0; j < n; j += 8)
+            _mm256_stream_si256((__m256i *)(dst + j), _mm256_loadu_si256((const __m256i_u *)(bytes + 4 * j)));
+        return;
+    }
+#elif defined(__SSE2__)
+    if (stream && ((uintptr_t)dst & 15) == 0 && (n & 3) == 0) {
+        const uint8_t *bytes = src;
+        for (size_t j = 0; j < n; j += 4)
+            _mm_stream_si128((__m128i *)(dst + j), _mm_loadu_si128((const __m128i_u *)(bytes + 4 * j)));
         return;
     }
 #endif
     memcpy(dst, src, 4 * n);
 }
 static inline void emitted(void) {
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__SSE2__)
     _mm_sfence();
 #endif
 }
@@ -248,6 +265,36 @@ static size_t code_planes(const uint8_t *t, size_t plane, uint8_t *out) {
     memcpy(out + 4, &raw, 4);
     return (size_t)(o - out);
 }
+// A wire group stores a byte mask followed by its selected bytes. SIMD loads may read
+// eight bytes only when the remaining input includes them, including at a piece boundary.
+static inline const uint8_t *expand_group(const uint8_t *src, const uint8_t *end, uint64_t *word) {
+    if (src == end) return NULL;
+    unsigned mask = *src++;
+    unsigned count = __builtin_popcount(mask);
+#if defined(__BMI2__) || (defined(__SSSE3__) && defined(__x86_64__)) || defined(__ARM_NEON)
+    if ((size_t)(end - src) >= 8) {
+#if defined(__BMI2__)
+        uint64_t packed;
+        memcpy(&packed, src, 8);
+        *word = _pdep_u64(packed, expand_mask[mask]);
+#elif defined(__SSSE3__) && defined(__x86_64__)
+        const __m128i packed = _mm_loadl_epi64((const __m128i *)src);
+        const __m128i indices = _mm_loadl_epi64((const __m128i *)expand_index[mask]);
+        *word = (uint64_t)_mm_cvtsi128_si64(_mm_shuffle_epi8(packed, indices));
+#else
+        const uint8x16_t packed = vcombine_u8(vld1_u8(src), vdup_n_u8(0));
+        *word = vget_lane_u64(vreinterpret_u64_u8(vqtbl1_u8(packed, vld1_u8(expand_index[mask]))), 0);
+#endif
+        return src + count;
+    }
+#endif
+    if ((size_t)(end - src) < count) return NULL;
+    uint64_t value = 0;
+    for (unsigned bits = mask; bits; bits &= bits - 1) value |= (uint64_t)*src++ << (8 * __builtin_ctz(bits));
+    *word = value;
+    return src;
+}
+
 // Inverse: fills 32 planes at t. Returns the bytes consumed, or 0 when the input is short or malformed.
 // `*present` receives the mask of planes that are not absent (0: t is all zero).
 // `compact`: only the present planes are written, one after the other in plane order (`*present` says which), with
@@ -272,7 +319,7 @@ static inline size_t unpack_planes(const uint8_t *in, const uint8_t *end, size_t
         next += plane;
         if (raw >> p & 1) {
             if ((size_t)(end - s) < plane) return 0;
-            if (compact) emit((px *)pl, (const uint32_t *)s, plane / 4, 1);
+            if (compact) emit((px *)pl, s, plane / 4, 1);
             else memcpy(pl, s, plane);
             s += plane;
             continue;
@@ -285,32 +332,10 @@ static inline size_t unpack_planes(const uint8_t *in, const uint8_t *end, size_t
         uint64_t w[32] = {0};
         for (uint32_t rest = g; rest; rest &= rest - 1) {
             int i = __builtin_ctz(rest);
-            if (end - s < 1) return 0;
-            unsigned m = *s++;
-            int k = __builtin_popcount(m);
-            if (end - s >= 8) {
-#if defined(__BMI2__)
-                uint64_t c;
-                memcpy(&c, s, 8);
-                w[i] = _pdep_u64(c, expand_mask[m]);
-#elif defined(__ARM_NEON)
-                w[i] = vget_lane_u64(vreinterpret_u64_u8(vqtbl1_u8(vcombine_u8(vld1_u8(s), vdup_n_u8(0)), vld1_u8(expand_index[m]))), 0);
-#else
-                uint64_t v = 0;
-                const uint8_t *q = s;
-                for (unsigned mm = m; mm; mm &= mm - 1) v |= (uint64_t)*q++ << (8 * __builtin_ctz(mm));
-                w[i] = v;
-#endif
-            } else {  // the last bytes of the input: never read past `end`
-                if (end - s < k) return 0;
-                uint64_t v = 0;
-                const uint8_t *q = s;
-                for (unsigned mm = m; mm; mm &= mm - 1) v |= (uint64_t)*q++ << (8 * __builtin_ctz(mm));
-                w[i] = v;
-            }
-            s += k;
+            s = expand_group(s, end, &w[i]);
+            if (!s) return 0;
         }
-        if (compact) emit((px *)pl, (const uint32_t *)w, plane / 4, 1);
+        if (compact) emit((px *)pl, w, plane / 4, 1);
         else memcpy(pl, w, plane);
     }
     return (size_t)(s - in);
@@ -353,17 +378,61 @@ int retina_photo_decode(const void *in, size_t size, void *strip, size_t width, 
     for (size_t k = first; k < first + count; k += BLOCK) {
         int empty;
         size_t used = decode_planes(s, end, BLOCK / 8, t, &empty);
-        if (!used) return -3;
+        if (!used) {
+            if (above) emitted();
+            return -3;
+        }
         s += used;
         if (empty) memset(r, 0, sizeof r);
         else {
             int64_t e = bshuf_untrans_bit_elem(t, r, BLOCK, 4);
-            if (e < 0) return (int)e;
+            if (e < 0) {
+                if (above) emitted();
+                return (int)e;
+            }
         }
         if (above) restore_via(r, d, k, BLOCK, width, layout, &left, above);
         else restore(r, d, k, BLOCK, width, layout, &left);
     }
     if (above) emitted();
+    return s == end ? 0 : -3;
+}
+
+long retina_motion_planes_encode(const uint32_t *zig_words, void *out, size_t capacity, size_t blocks) {
+    if ((!zig_words && blocks > 0) || (!out && blocks > 0)) return -1;
+    uint8_t *dst = (uint8_t *)out;
+    size_t at = 0;
+    for (size_t b = 0; b < blocks; b++) {
+        uint8_t t[BLOCK_BYTES];
+        int64_t e = bshuf_trans_bit_elem(zig_words + b * BLOCK, t, BLOCK, 4);
+        if (e < 0) return (long)e;
+        uint8_t coded[8 + BLOCK_BYTES + 8];
+        uint8_t *target = (at <= capacity && capacity - at >= sizeof(coded)) ? dst + at : coded;
+        size_t n = code_planes(t, BLOCK / 8, target);
+        if (at > capacity || n > capacity - at) return 0;
+        if (target == coded) memcpy(dst + at, coded, n);
+        at += n;
+    }
+    return (long)at;
+}
+
+long retina_motion_planes_decode(const void *in, size_t size, uint32_t *zig_words, size_t blocks) {
+    if ((!in && size > 0) || (!zig_words && blocks > 0)) return -1;
+    const uint8_t *s = (const uint8_t *)in;
+    const uint8_t *end = s + size;
+    for (size_t b = 0; b < blocks; b++) {
+        uint8_t t[BLOCK_BYTES];
+        int empty = 0;
+        size_t used = decode_planes(s, end, BLOCK / 8, t, &empty);
+        if (!used) return -3;
+        s += used;
+        if (empty) {
+            memset(zig_words + b * BLOCK, 0, BLOCK_BYTES);
+        } else {
+            int64_t e = bshuf_untrans_bit_elem(t, zig_words + b * BLOCK, BLOCK, 4);
+            if (e < 0) return (long)e;
+        }
+    }
     return s == end ? 0 : -3;
 }
 
@@ -385,7 +454,10 @@ int retina_photo_inverse(const void *in, void *strip, size_t width, size_t first
     uint32_t left = !first ? 0 : above ? above[(first - 1) % width] : d[first - 1];
     for (size_t k = first; k < first + count; k += BLOCK) {
         int64_t e = bshuf_untrans_bit_elem((const uint8_t *)in + 4 * (k - first), r, BLOCK, 4);
-        if (e < 0) return (int)e;
+        if (e < 0) {
+            if (above) emitted();
+            return (int)e;
+        }
         if (above) restore_via(r, d, k, BLOCK, width, layout, &left, above);
         else restore(r, d, k, BLOCK, width, layout, &left);
     }
@@ -506,12 +578,18 @@ int retina_photo_decode_ranked(const void *in, size_t size, void *strip, size_t 
     for (size_t k = first; k < first + count; k += BLOCK) {
         int empty;
         size_t used = decode_planes(s, end, BLOCK / 8, t, &empty);
-        if (!used) return -3;
+        if (!used) {
+            if (stream) emitted();
+            return -3;
+        }
         s += used;
         if (empty) memset(r, 0, sizeof r);
         else {
             int64_t e = bshuf_untrans_bit_elem(t, r, BLOCK, 4);
-            if (e < 0) return (int)e;
+            if (e < 0) {
+                if (stream) emitted();
+                return (int)e;
+            }
         }
         restore_ranked(r, strip, k, BLOCK, width, m, &left, above, lut, stream);
     }
@@ -527,7 +605,10 @@ int retina_photo_inverse_ranked(const void *in, void *strip, size_t width, size_
     uint32_t left = first ? above[(first - 1) % width] : 0;
     for (size_t k = first; k < first + count; k += BLOCK) {
         int64_t e = bshuf_untrans_bit_elem((const uint8_t *)in + 4 * (k - first), r, BLOCK, 4);
-        if (e < 0) return (int)e;
+        if (e < 0) {
+            if (stream) emitted();
+            return (int)e;
+        }
         restore_ranked(r, strip, k, BLOCK, width, m, &left, above, lut, stream);
     }
     if (stream) emitted();
@@ -541,8 +622,11 @@ long retina_photo_planes(const void *in, size_t size, size_t count, int coded, v
     for (size_t b = 0; b < count / BLOCK; b++) {
         table[2 * b] = base + (uint32_t)((size_t)(o - (uint8_t *)planes) / 4);
         if (!coded) {
-            if ((size_t)(end - s) < BLOCK_BYTES) return -3;
-            emit((px *)o, (const uint32_t *)s, BLOCK, 1);
+            if ((size_t)(end - s) < BLOCK_BYTES) {
+                emitted();
+                return -3;
+            }
+            emit((px *)o, s, BLOCK, 1);
             s += BLOCK_BYTES;
             o += BLOCK_BYTES;
             table[2 * b + 1] = 0xFFFFFFFFu;
@@ -550,13 +634,98 @@ long retina_photo_planes(const void *in, size_t size, size_t count, int coded, v
         }
         uint32_t present = 0;
         size_t used = unpack_planes(s, end, BLOCK / 8, o, &present, 1);
-        if (!used) return -3;
+        if (!used) {
+            emitted();
+            return -3;
+        }
         s += used;
         o += (size_t)__builtin_popcount(present) * (BLOCK / 8);
         table[2 * b + 1] = present;
     }
     emitted();
     return s == end ? (long)((size_t)(o - (uint8_t *)planes) / 4) : -3;
+}
+
+enum { PHOTO_GROUPS = BLOCK / RETINA_PHOTO_GROUP_PIXELS, PHOTO_GROUP_BYTES = RETINA_PHOTO_GROUP_PIXELS / 8 };
+_Static_assert(PHOTO_GROUP_BYTES == 2 * sizeof(uint64_t), "a local group holds two wire groups");
+
+// Write planes in ascending bit order within each group. Only one 8 KiB block of
+// scratch is needed, and shared Metal staging receives a single contiguous write per group.
+typedef struct {
+    uint64_t planes[PHOTO_GROUPS][32][2];
+    uint32_t masks[PHOTO_GROUPS];
+    unsigned lengths[PHOTO_GROUPS];
+} PhotoPlaneGroups;
+
+static inline void append_group(PhotoPlaneGroups *dest, unsigned group, uint32_t bit, uint64_t low, uint64_t high) {
+    if (!(low | high)) return;
+    uint64_t *pair = dest->planes[group][dest->lengths[group]++];
+    pair[0] = low;
+    pair[1] = high;
+    dest->masks[group] |= bit;
+}
+
+long retina_photo_grouped_planes(const void *input, size_t size, size_t count, int coded,
+                                uint32_t *planes, uint32_t base, uint32_t *blocks, uint32_t *groups) {
+    if (count % BLOCK || count > UINT32_MAX - base) return -2;
+    const uint8_t *src = input, *end = src + size;
+    uint32_t used = 0;
+    PhotoPlaneGroups scratch;
+    for (size_t block = 0; block < count / BLOCK; block++) {
+        uint32_t present = UINT32_MAX, raw = UINT32_MAX;
+        if (coded) {
+            if (end - src < 8) return -3;
+            memcpy(&present, src, 4);
+            memcpy(&raw, src + 4, 4);
+            src += 8;
+            if (raw & ~present) return -3;
+        }
+        blocks[2 * block] = base + used;
+        blocks[2 * block + 1] = present;
+        memset(scratch.masks, 0, sizeof scratch.masks);
+        memset(scratch.lengths, 0, sizeof scratch.lengths);
+        for (uint32_t bits = present; bits; bits &= bits - 1) {
+            uint32_t bit = 1u << __builtin_ctz(bits);
+            if (raw & bit) {
+                if (end - src < BLOCK / 8) return -3;
+                for (unsigned group = 0; group < PHOTO_GROUPS; group++) {
+                    uint64_t pair[2];
+                    memcpy(pair, src + group * PHOTO_GROUP_BYTES, sizeof pair);
+                    append_group(&scratch, group, bit, pair[0], pair[1]);
+                }
+                src += BLOCK / 8;
+                continue;
+            }
+            if (end - src < 4) return -3;
+            uint32_t wireGroups;
+            memcpy(&wireGroups, src, 4);
+            src += 4;
+            while (wireGroups) {
+                unsigned group = (unsigned)__builtin_ctz(wireGroups) / 2;
+                unsigned pairMask = (wireGroups >> (2 * group)) & 3u;
+                uint64_t low = 0, high = 0;
+                if (pairMask & 1u) {
+                    src = expand_group(src, end, &low);
+                    if (!src) return -3;
+                }
+                if (pairMask & 2u) {
+                    src = expand_group(src, end, &high);
+                    if (!src) return -3;
+                }
+                append_group(&scratch, group, bit, low, high);
+                wireGroups ^= pairMask << (2 * group);
+            }
+        }
+        for (unsigned group = 0; group < PHOTO_GROUPS; group++) {
+            uint32_t *entry = groups + 2 * (block * PHOTO_GROUPS + group);
+            entry[0] = base + used;
+            entry[1] = scratch.masks[group];
+            size_t bytes = PHOTO_GROUP_BYTES * scratch.lengths[group];
+            memcpy(planes + used, scratch.planes[group], bytes);
+            used += (uint32_t)(bytes / sizeof *planes);
+        }
+    }
+    return src == end ? (long)used : -3;
 }
 
 // 1 when `n` bytes (a multiple of 64) differ anywhere.

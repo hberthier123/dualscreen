@@ -17,6 +17,24 @@ struct CommitmentGate {
     }
 }
 
+/// Per-connection proof of the UDP return address, before a peer receives a pairing slot.
+struct ReturnAddressChallenge {
+    enum Decision: Equatable { case reject, reply(Data), admit }
+    private let token = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    let deadline: DispatchTime
+    private var replies = 0
+    init(now: DispatchTime = .now()) { deadline = now + 2 }
+    mutating func evaluate(_ packet: Data, now: DispatchTime = .now()) -> Decision {
+        guard now < deadline, packet.count <= 128 else { return .reject }
+        if replies > 0, packet == Data([6]) + token { return .admit }
+        guard replies < 4, packet.first == 4,
+              case .joinNonce(let challenge)? = (try? MessageEnvelope(decoding: Data(packet.dropFirst())))?.message,
+              challenge.count == 32 else { return .reject }
+        replies += 1
+        return .reply(Data([5]) + token)
+    }
+}
+
 final class AdmissionGate {
     private let lock = NSLock()
     private var active: UUID?
