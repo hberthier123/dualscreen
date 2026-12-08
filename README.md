@@ -8,7 +8,7 @@ DualScreen turns a second Mac, iPad or iPhone into a display for a Mac. Its main
 
 ## Current release
 
-Install **DualScreen 5K Host 0.7.33 (build 69)** on the sharing Mac and **Legacy Display 0.11.20 (build 59)** on the iMac. Both ZIPs contain universal Mac apps for Intel and Apple silicon. [Download both apps](https://github.com/hberthier123/dualscreen/releases/tag/host-0.7.33-viewer-0.11.20)
+Install **DualScreen 5K Host 0.7.36 (build 72)** on the sharing Mac (Apple silicon) and **Legacy Display 0.11.46 (build 85)** on the iMac (universal: Intel and Apple silicon). [Download both apps](https://github.com/hberthier123/dualscreen/releases/tag/host-0.7.36-viewer-0.11.46)
 
 With the iMac connected, open **iMac color profile** in the host’s menu bar or **Settings → Remote display**. Choose one of the ICC profiles installed on the iMac, or select **Display default** to restore the panel’s factory profile. The same control is available in the Legacy Display window.
 
